@@ -347,10 +347,12 @@ def stream(
                 # budget and a "big file alone" rule keep memory predictable.
                 size = media_size(msg)
                 if size > big_file_bytes:
-                    await _drain()
-                else:
-                    while in_flight_bytes + size > mem_budget_bytes and tasks:
+                    # A big file must not stall the queue behind it: let the small
+                    # files already downloading finish, then start it alone.
+                    while tasks:
                         await _wait_one()
+                while in_flight_bytes + size > mem_budget_bytes and tasks:
+                    await _wait_one()
                 in_flight_bytes += size
                 task = asyncio.create_task(process(msg, size))
                 tasks.add(task)
