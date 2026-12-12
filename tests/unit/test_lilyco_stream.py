@@ -159,3 +159,85 @@ def test_upload_stream_uses_folder_share() -> None:
         stream._run_kuake_upload, stream.mark_cursor = orig_run, orig_mark  # type: ignore[assignment]
     assert res.ok
     assert res.share_url == "https://pan.quark.cn/s/hi"
+
+
+def test_media_size_document_and_photo() -> None:
+    class Doc:
+        size = 123456
+
+    class DocMedia:
+        document = Doc()
+
+    class M1:
+        media = DocMedia()
+        id = 1
+
+    class Size:
+        size = 400
+
+    class Photo:
+        sizes = [Size()]
+
+    class PhotoMedia:
+        photo = Photo()
+
+    class M2:
+        media = PhotoMedia()
+        id = 2
+
+    class M3:
+        media = None
+        id = 3
+
+    assert stream.media_size(M1()) == 123456
+    assert stream.media_size(M2()) == 400
+    assert stream.media_size(M3()) == 0
+
+
+def test_duplicate_filename_gets_suffixed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(stream, "CURSOR", tmp_path / "cursor.jsonl")
+    monkeypatch.setattr(stream, "_CLAIMED", None)
+
+    class Doc:
+        mime_type = "video/mp4"
+        size = 10
+        attributes: list = []
+
+        class _Attr:
+            file_name = "same.mp4"
+
+        # attributes hold the name
+        def __init__(self) -> None:
+            self.attributes = [self._Attr()]
+
+    class Media:
+        document = Doc()
+
+    class Msg:
+        id = 7
+        media = Media()
+        peer_id = None
+
+    import asyncio as _asyncio
+    from types import SimpleNamespace
+
+    remotes: list[str] = []
+
+    def fake_run(fd_path, remote, fd, **_):
+        remotes.append(remote)
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    def fake_mark(msg_id, remote):
+        stream._CLAIMED.add(remote)  # type: ignore[union-attr]
+
+    monkeypatch.setattr(stream, "_run_kuake_upload", fake_run)
+    monkeypatch.setattr(stream, "mark_cursor", fake_mark)
+    stream._CLAIMED = set()
+
+    async def chunks():
+        yield b"x" * 4
+
+    first = _asyncio.run(stream.upload_stream(chunks(), Msg(), "/d", share_url="u"))
+    second = _asyncio.run(stream.upload_stream(chunks(), Msg(), "/d", share_url="u"))
+    assert first.remote == "/d/same.mp4"
+    assert second.remote == "/d/same_7.mp4"

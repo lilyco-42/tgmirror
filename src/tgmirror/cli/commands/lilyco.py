@@ -21,6 +21,7 @@ from tgmirror.bridge.stream import (
     load_cursor,
     load_watermark,
     media_filename,
+    media_size,
     save_watermark,
     share_folder_link,
     tg_link,
@@ -176,6 +177,13 @@ def stream(
         int,
         typer.Option("--run-timeout", help="整轮运行硬超时秒数，超时退出以便续跑（默认 1800）"),
     ] = 1800,
+    mem_budget: Annotated[
+        int,
+        typer.Option(
+            "--mem-budget",
+            help="并发下载占用的内存上限 MiB（memfd 全在内存里；默认 2048）",
+        ),
+    ] = 2048,
 ) -> None:
     """零落盘：读频道消息→媒体流内存直传酷夸→返回分享链接+TG原链接。"""
     import asyncio
@@ -184,6 +192,7 @@ def stream(
 
     rt: Runtime = ctx.obj
     iter_limit = None if limit == 0 else limit
+    mem_budget_bytes = max(64, mem_budget) * 1024 * 1024
 
     async def _run():
         # Reuse tgmirror's own connection: OS session lock (no double-login),
@@ -212,6 +221,102 @@ def stream(
             lowest_seen = offset_id
             walked = 0  # messages visited this round (for periodic watermark saves)
 
+            tasks: set[asyncio.Task] = set()
+            in_flight_bytes = 0
+            big_file_bytes = mem_budget_bytes // 3 or 1
+
+            async def process(msg, size: int) -> None:
+                nonlocal ok_count, fail_count, in_flight_bytes
+                try:
+                    res = None
+                    for attempt in range(6):
+                        try:
+                            res = await upload_stream(
+                                auth.iter_media_chunks(msg),
+                                msg,
+                                dest,
+                                uname=uname,
+                                entity_id=entity.id,
+                                dry_run=dry_run,
+                                days=days,
+                                idle_timeout=idle_timeout,
+                                share_url=folder_share,
+                            )
+                            break
+                        except FloodWait as fw:
+                            wait = int(fw.seconds)
+                            if wait > max_wait:
+                                typer.echo(
+                                    f"[限速] msg#{msg.id} 需等 {wait}s > --max-wait {max_wait}s，"
+                                    f"跳过（下次重跑会续传）",
+                                    err=True,
+                                )
+                                res = None
+                                break
+                            typer.echo(
+                                f"[限速] 等待 {wait}s 后重试 msg#{msg.id}（第 {attempt + 1} 次）",
+                                err=True,
+                            )
+                            await asyncio.sleep(wait + 1)
+                            continue
+                        except Exception as exc:  # transient network / Telethon internals
+                            typer.echo(
+                                f"[重试] msg#{msg.id} {type(exc).__name__}: "
+                                f"{exc}（第 {attempt + 1} 次）",
+                                err=True,
+                            )
+                            await asyncio.sleep(3)
+                            continue
+
+                    retry = 0
+                    while res is not None and not res.ok and retry < 3:
+                        retry += 1
+                        typer.echo(f"[重试] msg#{msg.id} {res.detail}（第 {retry} 次）", err=True)
+                        await asyncio.sleep(3)
+                        try:
+                            res = await upload_stream(
+                                auth.iter_media_chunks(msg),
+                                msg,
+                                dest,
+                                uname=uname,
+                                entity_id=entity.id,
+                                dry_run=dry_run,
+                                days=days,
+                                idle_timeout=idle_timeout,
+                                share_url=folder_share,
+                            )
+                        except Exception as exc:
+                            typer.echo(
+                                f"[重试失败] msg#{msg.id} {type(exc).__name__}: {exc}", err=True
+                            )
+                            break
+
+                    if res is None:
+                        fail_count += 1
+                        return
+                    prefix = "[媒体]" if res.ok else "[失败]"
+                    line = f"{prefix} msg#{res.msg_id} {res.detail}"
+                    if res.share_url:
+                        line += f"\n    酷夸: {res.share_url}"
+                    line += f"\n    TG:   {res.tg_url}"
+                    typer.echo(line)
+                    if res.ok:
+                        ok_count += 1
+                        if delay > 0 and not dry_run:
+                            await asyncio.sleep(delay)
+                    else:
+                        fail_count += 1
+                finally:
+                    in_flight_bytes = max(0, in_flight_bytes - size)
+
+            async def _wait_one() -> None:
+                if tasks:
+                    await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+
+            async def _drain() -> None:
+                while tasks:
+                    await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+
             stream_iter = auth.iter_messages_stream(entity, limit=iter_limit, offset_id=offset_id)
             async for msg in stream_iter:
                 # Every message is walked newest→oldest: track the lowest id seen
@@ -237,85 +342,27 @@ def stream(
                     continue
                 seen_ids.add(msg.id)
 
-                # FloodWait-safe + idle-timeout retry (cursor keeps it idempotent).
-                res = None
-                for attempt in range(6):
-                    try:
-                        res = await upload_stream(
-                            auth.iter_media_chunks(msg),
-                            msg,
-                            dest,
-                            uname=uname,
-                            entity_id=entity.id,
-                            dry_run=dry_run,
-                            days=days,
-                            idle_timeout=idle_timeout,
-                            share_url=folder_share,
-                        )
-                        break
-                    except FloodWait as fw:
-                        wait = int(fw.seconds)
-                        if wait > max_wait:
-                            typer.echo(
-                                f"[限速] msg#{msg.id} 需等 {wait}s > --max-wait {max_wait}s，"
-                                f"跳过（下次重跑会续传）",
-                                err=True,
-                            )
-                            res = None
-                            break
-                        typer.echo(
-                            f"[限速] 等待 {wait}s 后重试 msg#{msg.id}（第 {attempt + 1} 次）",
-                            err=True,
-                        )
-                        await asyncio.sleep(wait + 1)
-                        continue
-                    except Exception as exc:  # transient network / Telethon internals
-                        typer.echo(
-                            f"[重试] msg#{msg.id} {type(exc).__name__}: "
-                            f"{exc}（第 {attempt + 1} 次）",
-                            err=True,
-                        )
-                        await asyncio.sleep(3)
-                        continue
-
-                # A non-ok result (e.g. idle timeout) is retried a few times too.
-                retry = 0
-                while res is not None and not res.ok and retry < 3:
-                    retry += 1
-                    typer.echo(f"[重试] msg#{msg.id} {res.detail}（第 {retry} 次）", err=True)
-                    await asyncio.sleep(3)
-                    try:
-                        res = await upload_stream(
-                            auth.iter_media_chunks(msg),
-                            msg,
-                            dest,
-                            uname=uname,
-                            entity_id=entity.id,
-                            dry_run=dry_run,
-                            days=days,
-                            idle_timeout=idle_timeout,
-                            share_url=folder_share,
-                        )
-                    except Exception as exc:
-                        typer.echo(f"[重试失败] msg#{msg.id} {type(exc).__name__}: {exc}", err=True)
-                        break
-
-                if res is None:
-                    fail_count += 1
-                    continue
-                prefix = "[媒体]" if res.ok else "[失败]"
-                line = f"{prefix} msg#{res.msg_id} {res.detail}"
-                if res.share_url:
-                    line += f"\n    酷夸: {res.share_url}"
-                line += f"\n    TG:   {res.tg_url}"
-                typer.echo(line)
-                if res.ok:
-                    ok_count += 1
+                # --- bounded concurrency: downloads/kuake uploads run in parallel,
+                # but every in-flight file lives in a memfd (i.e. RAM), so a byte
+                # budget and a "big file alone" rule keep memory predictable.
+                size = media_size(msg)
+                if size > big_file_bytes:
+                    await _drain()
                 else:
-                    fail_count += 1
-                if delay > 0 and not dry_run:
-                    await asyncio.sleep(delay)
+                    while in_flight_bytes + size > mem_budget_bytes and tasks:
+                        await _wait_one()
+                in_flight_bytes += size
+                task = asyncio.create_task(process(msg, size))
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
 
+                # Barrier every 50 messages: watermark may only advance once
+                # everything above it has really finished (safe on crash).
+                if walked % 50 == 0:
+                    await _drain()
+                    save_watermark(channel, lowest_seen)
+
+            await _drain()
             skipped = len(seen_ids) - ok_count - fail_count
             # Persist the resume point so the next round continues from here.
             if lowest_seen and lowest_seen != offset_id:

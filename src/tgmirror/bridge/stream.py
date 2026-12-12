@@ -59,10 +59,37 @@ def load_cursor() -> set[int]:
     return done
 
 
+_CLAIMED: set[str] | None = None
+
+
+def _claimed_remotes() -> set[str]:
+    """Remote paths already taken by an upload (cached; the cursor can be huge)."""
+    global _CLAIMED
+    if _CLAIMED is not None:
+        return _CLAIMED
+    if not CURSOR.exists():
+        _CLAIMED = set()
+        return _CLAIMED
+    out: set[str] = set()
+    for line in CURSOR.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            remote = json.loads(line).get("remote")
+        except (json.JSONDecodeError, AttributeError):
+            continue
+        if remote:
+            out.add(str(remote))
+    _CLAIMED = out
+    return out
+
+
 def mark_cursor(msg_id: int, remote: str) -> None:
     CURSOR.parent.mkdir(parents=True, exist_ok=True)
     with CURSOR.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps({"msg_id": msg_id, "remote": remote}, ensure_ascii=False) + "\n")
+    if _CLAIMED is not None:
+        _CLAIMED.add(remote)
 
 
 def _watermark_path(channel: str) -> Path:
@@ -86,6 +113,33 @@ def save_watermark(channel: str, offset_id: int) -> None:
     p = _watermark_path(channel)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps({"offset_id": int(offset_id)}), encoding="utf-8")
+
+
+def media_size(msg) -> int:
+    """Best-effort size in bytes of a message's media (0 when unknown).
+
+    Used to budget how many downloads may run at once: every in-flight media
+    file is held in a memfd, i.e. in RAM.
+    """
+    media = getattr(msg, "media", None)
+    if media is None:
+        return 0
+    doc = getattr(media, "document", None)
+    if doc is not None:
+        return int(getattr(doc, "size", 0) or 0)
+    photo = getattr(media, "photo", None)
+    if photo is not None:
+        # Thumbnails/sizes live in photo.sizes; the largest is a good estimate.
+        best = 0
+        for size in getattr(photo, "sizes", []) or []:
+            for attr in ("size", "sizes"):
+                val = getattr(size, attr, None)
+                if isinstance(val, int):
+                    best = max(best, val)
+                elif isinstance(val, (list, tuple)):
+                    best = max(best, max((v for v in val if isinstance(v, int)), default=0))
+        return best
+    return 0
 
 
 def media_filename(msg) -> str | None:
@@ -172,6 +226,12 @@ async def upload_stream(
     if not filename:
         return StreamResult(msg.id, "skip", None, None, tg, "无媒体文件", True)
     remote = dest.rstrip("/") + "/" + filename
+    # Telegram lets two different messages carry the same file name; without a
+    # suffix the second upload overwrites the first (data loss on kuake).
+    if remote in _claimed_remotes():
+        stem, dot, ext = filename.rpartition(".")
+        filename = f"{stem or filename}_{msg.id}{dot}{ext}" if dot else f"{filename}_{msg.id}"
+        remote = dest.rstrip("/") + "/" + filename
     if dry_run:
         return StreamResult(msg.id, "media", remote, None, tg, "dry-run", True)
 
