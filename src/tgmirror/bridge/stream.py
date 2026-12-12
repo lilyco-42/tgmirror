@@ -132,6 +132,7 @@ async def upload_stream(
     entity_id: int | None = None,
     dry_run: bool = False,
     days: int = 0,
+    idle_timeout: int = 120,
 ) -> StreamResult:
     """Stream one media message straight into kuake via memfd. Zero disk writes.
 
@@ -152,7 +153,25 @@ async def upload_stream(
 
     fd = os.memfd_create("tg-media", 0)
     try:
-        async for chunk in chunks:
+        # Each next-chunk wait is bounded: Telethon can block forever inside
+        # iter_download on a stale connection, which would silently stall a
+        # long unattended run. A timeout surfaces as a retryable failure.
+        chunk_iter = chunks.__aiter__()
+        while True:
+            try:
+                chunk = await asyncio.wait_for(chunk_iter.__anext__(), timeout=idle_timeout)
+            except StopAsyncIteration:
+                break
+            except TimeoutError:
+                return StreamResult(
+                    msg.id,
+                    "media",
+                    remote,
+                    None,
+                    tg,
+                    f"下载空闲超时（{idle_timeout}s 无数据）",
+                    False,
+                )
             os.write(fd, chunk)
         total = os.lseek(fd, 0, os.SEEK_CUR)
         os.lseek(fd, 0, os.SEEK_SET)

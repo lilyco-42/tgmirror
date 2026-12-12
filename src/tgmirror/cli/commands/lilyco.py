@@ -165,6 +165,14 @@ def stream(
         int,
         typer.Option("--max-wait", help="单次 FloodWait 最长等待秒数，超时则跳过该条（默认 300）"),
     ] = 300,
+    idle_timeout: Annotated[
+        int,
+        typer.Option("--idle-timeout", help="单条媒体下载的空闲超时秒数，卡住则重试（默认 120）"),
+    ] = 120,
+    run_timeout: Annotated[
+        int,
+        typer.Option("--run-timeout", help="整轮运行硬超时秒数，超时退出以便续跑（默认 1800）"),
+    ] = 1800,
 ) -> None:
     """零落盘：读频道消息→媒体流内存直传酷夸→返回分享链接+TG原链接。"""
     import asyncio
@@ -207,7 +215,7 @@ def stream(
                     continue
                 seen_ids.add(msg.id)
 
-                # FloodWait-safe: wait then retry (cursor keeps it idempotent).
+                # FloodWait-safe + idle-timeout retry (cursor keeps it idempotent).
                 res = None
                 for attempt in range(6):
                     try:
@@ -219,6 +227,7 @@ def stream(
                             entity_id=entity.id,
                             dry_run=dry_run,
                             days=days,
+                            idle_timeout=idle_timeout,
                         )
                         break
                     except FloodWait as fw:
@@ -236,6 +245,36 @@ def stream(
                             err=True,
                         )
                         await asyncio.sleep(wait + 1)
+                        continue
+                    except Exception as exc:  # transient network / Telethon internals
+                        typer.echo(
+                            f"[重试] msg#{msg.id} {type(exc).__name__}: "
+                            f"{exc}（第 {attempt + 1} 次）",
+                            err=True,
+                        )
+                        await asyncio.sleep(3)
+                        continue
+
+                # A non-ok result (e.g. idle timeout) is retried a few times too.
+                retry = 0
+                while res is not None and not res.ok and retry < 3:
+                    retry += 1
+                    typer.echo(f"[重试] msg#{msg.id} {res.detail}（第 {retry} 次）", err=True)
+                    await asyncio.sleep(3)
+                    try:
+                        res = await upload_stream(
+                            auth.iter_media_chunks(msg),
+                            msg,
+                            dest,
+                            uname=uname,
+                            entity_id=entity.id,
+                            dry_run=dry_run,
+                            days=days,
+                            idle_timeout=idle_timeout,
+                        )
+                    except Exception as exc:
+                        typer.echo(f"[重试失败] msg#{msg.id} {type(exc).__name__}: {exc}", err=True)
+                        break
 
                 if res is None:
                     fail_count += 1
@@ -257,7 +296,10 @@ def stream(
             typer.echo(f"\n[完成] 成功 {ok_count}，失败 {fail_count}，跳过 {skipped}")
 
     try:
-        asyncio.run(_run())
+        asyncio.run(asyncio.wait_for(_run(), timeout=run_timeout))
+    except TimeoutError:
+        typer.echo(f"[超时] 本轮超过 {run_timeout}s 未完成，退出以便续跑（游标已保存）", err=True)
+        raise typer.Exit(code=3) from None
     except SessionBusy:
         typer.echo("session 已被其它工具占用（如 tg-uk），请先关闭后再运行。", err=True)
         raise typer.Exit(code=1) from None
