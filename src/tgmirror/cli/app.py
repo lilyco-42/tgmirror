@@ -22,6 +22,7 @@ from tgmirror.cli.commands import (
     history,
     inspect,
     limits,
+    lilyco,
     repost,
     restore,
     retry,
@@ -126,6 +127,7 @@ app.command("login")(auth.login)
 app.command("logout")(auth.logout)
 app.command("whoami")(auth.whoami)
 app.command("channels")(channels.channels)
+app.add_typer(lilyco.lilyco_app, name="lilyco")
 app.add_typer(topics.topics_app, name="topics")
 app.command("clone")(clone.clone)
 app.command("run")(run.run_clone)
