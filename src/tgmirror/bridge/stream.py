@@ -65,6 +65,29 @@ def mark_cursor(msg_id: int, remote: str) -> None:
         fh.write(json.dumps({"msg_id": msg_id, "remote": remote}, ensure_ascii=False) + "\n")
 
 
+def _watermark_path(channel: str) -> Path:
+    """Per-channel resume point: the lowest message id this run has walked past."""
+    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in channel)
+    return CURSOR.parent / f"stream_watermark_{safe}.json"
+
+
+def load_watermark(channel: str) -> int:
+    """Lowest message id already fully walked (0 = start from the newest)."""
+    p = _watermark_path(channel)
+    if not p.exists():
+        return 0
+    try:
+        return int(json.loads(p.read_text(encoding="utf-8")).get("offset_id", 0))
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return 0
+
+
+def save_watermark(channel: str, offset_id: int) -> None:
+    p = _watermark_path(channel)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"offset_id": int(offset_id)}), encoding="utf-8")
+
+
 def media_filename(msg) -> str | None:
     """Best-effort filename/extension for a Telegram media message.
 

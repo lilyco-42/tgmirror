@@ -1279,13 +1279,17 @@ class TelethonAuth:
         with mapped_errors():
             return await self._client.get_entity(ref)
 
-    async def iter_messages_stream(self, entity, limit: int | None):
+    async def iter_messages_stream(self, entity, limit: int | None, *, offset_id: int = 0):
         """Yield messages from ``entity`` for the lilyco stream command.
 
         ``limit=None`` iterates the whole history (used by ``--limit 0``).
+        ``offset_id`` resumes just below that message id, so a long unattended
+        run does not re-walk the whole history every round.
         """
         with mapped_errors():
-            async for message in self._client.iter_messages(entity, limit=limit):
+            async for message in self._client.iter_messages(
+                entity, limit=limit, offset_id=offset_id
+            ):
                 yield message
 
     async def iter_media_chunks(self, message):

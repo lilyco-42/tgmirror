@@ -86,3 +86,23 @@ def test_media_filename_document() -> None:
 
     assert stream.media_filename(FakeMsg()) == "clip.mp4"
 
+
+
+def test_watermark_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(stream, "CURSOR", tmp_path / "cursor.jsonl")
+    assert stream.load_watermark("zyzzz6") == 0
+    stream.save_watermark("zyzzz6", 48584)
+    assert stream.load_watermark("zyzzz6") == 48584
+    # per-channel independence
+    assert stream.load_watermark("lps999") == 0
+    stream.save_watermark("lps999", 14206)
+    assert stream.load_watermark("zyzzz6") == 48584
+    assert stream.load_watermark("lps999") == 14206
+
+
+def test_watermark_corrupt_tolerated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(stream, "CURSOR", tmp_path / "cursor.jsonl")
+    stream.save_watermark("x", 100)
+    p = stream._watermark_path("x")
+    p.write_text("not-json", encoding="utf-8")
+    assert stream.load_watermark("x") == 0

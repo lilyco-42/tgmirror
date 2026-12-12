@@ -19,7 +19,9 @@ from tgmirror.bridge.kuake import (
 from tgmirror.bridge.stream import (
     extract_links,
     load_cursor,
+    load_watermark,
     media_filename,
+    save_watermark,
     tg_link,
     upload_stream,
 )
@@ -197,8 +199,21 @@ def stream(
             seen_ids: set[int] = set()
             ok_count = 0
             fail_count = 0
+            offset_id = load_watermark(channel)
+            if offset_id:
+                typer.echo(f"从水位线续跑（offset_id={offset_id}，跳过更新的历史）", err=True)
+            lowest_seen = offset_id
+            walked = 0  # messages visited this round (for periodic watermark saves)
 
-            async for msg in auth.iter_messages_stream(entity, limit=iter_limit):
+            stream_iter = auth.iter_messages_stream(entity, limit=iter_limit, offset_id=offset_id)
+            async for msg in stream_iter:
+                # Every message is walked newest→oldest: track the lowest id seen
+                # so a resume starts here instead of re-walking the whole history.
+                lowest_seen = msg.id
+                walked += 1
+                # Save the resume point every 50 messages (survives --run-timeout).
+                if walked % 50 == 0:
+                    save_watermark(channel, lowest_seen)
                 # 1) 文字链接（永远不落盘）
                 links = extract_links(msg.text or "")
                 for url in links:
@@ -293,7 +308,12 @@ def stream(
                     await asyncio.sleep(delay)
 
             skipped = len(seen_ids) - ok_count - fail_count
-            typer.echo(f"\n[完成] 成功 {ok_count}，失败 {fail_count}，跳过 {skipped}")
+            # Persist the resume point so the next round continues from here.
+            if lowest_seen and lowest_seen != offset_id:
+                save_watermark(channel, lowest_seen)
+            typer.echo(
+                f"\n[完成] 成功 {ok_count}，失败 {fail_count}，跳过 {skipped}，水位线={lowest_seen}"
+            )
 
     try:
         asyncio.run(asyncio.wait_for(_run(), timeout=run_timeout))
