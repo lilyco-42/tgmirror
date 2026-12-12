@@ -19,6 +19,7 @@ from tgmirror.bridge.kuake import (
 from tgmirror.bridge.stream import (
     extract_links,
     load_cursor,
+    media_filename,
     tg_link,
     upload_stream,
 )
@@ -199,6 +200,10 @@ def stream(
                     continue
                 if msg.id in done or msg.id in seen_ids:
                     typer.echo(f"[跳过] msg#{msg.id} 已转存")
+                    continue
+                # A web-page preview also carries `msg.media`, but there is no file to move.
+                if media_filename(msg) is None:
+                    seen_ids.add(msg.id)
                     continue
                 seen_ids.add(msg.id)
 
