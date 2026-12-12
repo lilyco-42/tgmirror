@@ -276,7 +276,9 @@ async def upload_stream(
 
 def _run_kuake_upload(fd_path: str, remote: str, fd: int):
     return subprocess.run(
-        [KUAKE_BIN, "upload", fd_path, remote],
+        # Parallel parts matter for big files: measured 1.5 MiB/s serial,
+        # 3.0 MiB/s at 8 (a 200 MiB file: 132 s -> 67 s).
+        [KUAKE_BIN, "upload", fd_path, remote, "--max_upload_parallel", "8"],
         capture_output=True,
         text=True,
         env=_kuake_env(),
