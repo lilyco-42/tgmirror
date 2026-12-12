@@ -22,6 +22,7 @@ from tgmirror.bridge.stream import (
     load_watermark,
     media_filename,
     save_watermark,
+    share_folder_link,
     tg_link,
     upload_stream,
 )
@@ -202,6 +203,12 @@ def stream(
             offset_id = load_watermark(channel)
             if offset_id:
                 typer.echo(f"从水位线续跑（offset_id={offset_id}，跳过更新的历史）", err=True)
+            # One public link for the whole folder (reused on later rounds).
+            folder_share = None
+            if not dry_run and not links_only:
+                folder_share = await asyncio.to_thread(share_folder_link, dest, days, channel)
+                if folder_share:
+                    typer.echo(f"[分享] 目录链接: {folder_share}", err=True)
             lowest_seen = offset_id
             walked = 0  # messages visited this round (for periodic watermark saves)
 
@@ -243,6 +250,7 @@ def stream(
                             dry_run=dry_run,
                             days=days,
                             idle_timeout=idle_timeout,
+                            share_url=folder_share,
                         )
                         break
                     except FloodWait as fw:
@@ -286,6 +294,7 @@ def stream(
                             dry_run=dry_run,
                             days=days,
                             idle_timeout=idle_timeout,
+                            share_url=folder_share,
                         )
                     except Exception as exc:
                         typer.echo(f"[重试失败] msg#{msg.id} {type(exc).__name__}: {exc}", err=True)

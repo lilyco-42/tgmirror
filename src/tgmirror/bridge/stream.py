@@ -156,6 +156,7 @@ async def upload_stream(
     dry_run: bool = False,
     days: int = 0,
     idle_timeout: int = 120,
+    share_url: str | None = None,
 ) -> StreamResult:
     """Stream one media message straight into kuake via memfd. Zero disk writes.
 
@@ -213,7 +214,12 @@ async def upload_stream(
                 False,
             )
         mark_cursor(msg.id, remote)
-        share = await asyncio.to_thread(create_share, remote, days)
+        # The folder already has a public link: never mint one per file.
+        share = (
+            share_url
+            if share_url is not None
+            else await asyncio.to_thread(create_share, remote, days)
+        )
         return StreamResult(
             msg.id, "media", remote, share, tg, f"ok ({total / 1048576:.1f} MiB)", True
         )
@@ -231,6 +237,34 @@ def _run_kuake_upload(fd_path: str, remote: str, fd: int):
         timeout=900,
         check=False,
     )
+
+
+def _share_path(channel: str) -> Path:
+    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in channel)
+    return CURSOR.parent / f"stream_share_{safe}.json"
+
+
+def share_folder_link(dest: str, days: int = 0, channel: str | None = None) -> str | None:
+    """One share link for the whole destination folder, reused across rounds.
+
+    A per-file share costs ~3 s and would create tens of thousands of links;
+    one link for the folder is both faster and far easier to hand out.
+    """
+    if channel:
+        p = _share_path(channel)
+        if p.exists():
+            try:
+                url = json.loads(p.read_text(encoding="utf-8")).get("url")
+                if url:
+                    return str(url)
+            except (json.JSONDecodeError, OSError, TypeError):
+                pass
+    url = create_share(dest, days)
+    if url and channel:
+        p = _share_path(channel)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"dest": dest, "url": url}, ensure_ascii=False), encoding="utf-8")
+    return url
 
 
 def create_share(remote: str, days: int = 0) -> str | None:

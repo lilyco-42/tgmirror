@@ -106,3 +106,56 @@ def test_watermark_corrupt_tolerated(tmp_path: Path, monkeypatch: pytest.MonkeyP
     p = stream._watermark_path("x")
     p.write_text("not-json", encoding="utf-8")
     assert stream.load_watermark("x") == 0
+
+
+def test_share_folder_link_reused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(stream, "CURSOR", tmp_path / "cursor.jsonl")
+    calls: list[str] = []
+
+    def fake_create_share(remote: str, days: int = 0) -> str:
+        calls.append(remote)
+        return "https://pan.quark.cn/s/folder1"
+
+    monkeypatch.setattr(stream, "create_share", fake_create_share)
+    first = stream.share_folder_link("/tg-resources/zyzzz6", 0, "zyzzz6")
+    second = stream.share_folder_link("/tg-resources/zyzzz6", 0, "zyzzz6")
+    assert first == second == "https://pan.quark.cn/s/folder1"
+    # One share for the folder, not one per file.
+    assert calls == ["/tg-resources/zyzzz6"]
+
+
+def test_upload_stream_uses_folder_share() -> None:
+    class FakeDoc:
+        mime_type = "image/jpeg"
+        attributes: list = []
+
+    class FakeMedia:
+        document = FakeDoc()
+
+    class FakeMsg:
+        id = 501
+        media = FakeMedia()
+        peer_id = None
+
+    async def chunks():
+        yield b"x" * 10
+
+    import asyncio as _asyncio
+    from types import SimpleNamespace
+
+    def fake_run(fd_path, remote, fd, **_):
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    orig_run, orig_mark = stream._run_kuake_upload, stream.mark_cursor
+    stream._run_kuake_upload = fake_run  # type: ignore[assignment]
+    stream.mark_cursor = lambda *a, **k: None  # type: ignore[assignment]
+    try:
+        res = _asyncio.run(
+            stream.upload_stream(
+                chunks(), FakeMsg(), "/tg-resources/zyzzz6", share_url="https://pan.quark.cn/s/hi"
+            )
+        )
+    finally:
+        stream._run_kuake_upload, stream.mark_cursor = orig_run, orig_mark  # type: ignore[assignment]
+    assert res.ok
+    assert res.share_url == "https://pan.quark.cn/s/hi"
