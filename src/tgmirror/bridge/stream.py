@@ -201,7 +201,7 @@ def _kuake_env() -> dict[str, str]:
 
 
 async def upload_stream(
-    chunks,
+    fill,
     msg,
     dest: str,
     *,
@@ -214,8 +214,9 @@ async def upload_stream(
 ) -> StreamResult:
     """Stream one media message straight into kuake via memfd. Zero disk writes.
 
-    ``chunks`` is an async iterator of raw media bytes supplied by the gateway's
-    locked client; only the blocking kuake subprocess is offloaded to a thread.
+    ``fill(fd)`` downloads the media into that memfd through the gateway's locked
+    client (several requests in flight) and returns the size; only the blocking
+    kuake subprocess is offloaded to a thread.
     """
     import asyncio
 
@@ -237,27 +238,13 @@ async def upload_stream(
 
     fd = os.memfd_create("tg-media", 0)
     try:
-        # Each next-chunk wait is bounded: Telethon can block forever inside
-        # iter_download on a stale connection, which would silently stall a
-        # long unattended run. A timeout surfaces as a retryable failure.
-        chunk_iter = chunks.__aiter__()
-        while True:
-            try:
-                chunk = await asyncio.wait_for(chunk_iter.__anext__(), timeout=idle_timeout)
-            except StopAsyncIteration:
-                break
-            except TimeoutError:
-                return StreamResult(
-                    msg.id,
-                    "media",
-                    remote,
-                    None,
-                    tg,
-                    f"下载空闲超时（{idle_timeout}s 无数据）",
-                    False,
-                )
-            os.write(fd, chunk)
-        total = os.lseek(fd, 0, os.SEEK_CUR)
+        # ``fill`` writes the media straight into this fd (parallel requests, no
+        # disk) and returns the byte count. Its per-request timeout lives in the
+        # gateway; a whole-file deadline here would punish a legitimately big file
+        # on a slow link.
+        total = await fill(fd)
+        if not total:
+            total = os.lseek(fd, 0, os.SEEK_CUR)
         os.lseek(fd, 0, os.SEEK_SET)
         fd_path = f"/proc/self/fd/{fd}"
         # Offload ONLY the blocking subprocess; keep the fd open in this thread.

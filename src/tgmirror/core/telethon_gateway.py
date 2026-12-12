@@ -1264,6 +1264,7 @@ class TelethonAuth:
 
     def __init__(self, client: TelegramClient) -> None:
         self._client = client
+        self._down_sender: Any = None  # one connection of our own, made on first use
 
     async def account(self) -> AccountInfo | None:
         with mapped_errors():
@@ -1297,6 +1298,102 @@ class TelethonAuth:
         with mapped_errors():
             async for chunk in self._client.iter_download(message.media):
                 yield chunk
+
+    async def _new_sender(self) -> MTProtoSender:
+        """A connection of its own to this account's data centre, on the same auth key."""
+        client = self._client
+        dc = await client._get_dc(client.session.dc_id)  # noqa: SLF001
+        sender = MTProtoSender(client.session.auth_key, loggers=client._log)  # noqa: SLF001
+        await sender.connect(
+            client._connection(  # noqa: SLF001
+                dc.ip_address,
+                dc.port,
+                dc.id,
+                loggers=client._log,  # noqa: SLF001
+                proxy=client._proxy,  # noqa: SLF001
+                local_addr=client._local_addr,  # noqa: SLF001
+            )
+        )
+        return sender
+
+    async def _get_file(self, sender: object, location: object, offset: int):
+        """One GetFile request of a streaming download, transport errors as pressure."""
+        try:
+            with mapped_errors():
+                return await asyncio.wait_for(
+                    self._client._call(  # noqa: SLF001
+                        sender, GetFileRequest(location, offset=offset, limit=DOWN_PART)
+                    ),
+                    30.0,
+                )
+        except InvalidBufferError as exc:  # code 429: Telegram's flood at transport level
+            raise TransportPressure(f"transport error {exc.code}", flood=exc.code == 429) from exc
+        except Transient as exc:  # closed connection, no answer in time
+            raise TransportPressure(str(exc)) from exc
+
+    async def fill_memfd(self, message, fd: int) -> int:
+        """Download ``message``'s media straight into ``fd`` (a memfd), many requests in flight.
+
+        One request at a time is bound by round-trip latency (docs/06-lo-trinh.md, spike 12:
+        4 MB/s one at a time, 30 MB/s with eight in flight). The offsets are known, so parts are
+        written where they belong and this generator yields the file once, front to back, for the
+        caller to feed straight to ``kuake`` — nothing ever touches the disk.
+
+        Falls back to Telethon's own download when the media is not a poolable document.
+        Returns the number of bytes written.
+        """
+        import os
+
+        budget = _budget(4)  # per transfer; several transfers may run side by side
+        doc = getattr(message, "media", None)
+        document = getattr(doc, "document", None)
+        size = int(getattr(document, "size", 0) or 0)
+        if document is None or size <= 0:
+            total = 0
+            async for piece in self.iter_media_chunks(message):
+                os.write(fd, piece)
+                total += len(piece)
+            return total
+
+        dc_id, location = utils.get_input_location(doc)
+        home = self._client.session.dc_id
+        # One connection per transfer: several files download at once, and a
+        # sender multiplexes requests but is not meant to be driven by many
+        # independent transfers (observed: KeyError inside its pending map).
+        # A file on another data centre must go through an exported sender or
+        # Telegram answers FILE_MIGRATE and every part fails.
+        if dc_id is not None and dc_id != home:
+            # Cross-DC file: let Telethon handle the export/migrate dance, which
+            # also retries after FILE_MIGRATE; our own sender would just fail.
+            total = 0
+            async for piece in self._client.iter_download(doc):
+                os.write(fd, piece)
+                total += len(piece)
+            return total
+        sender = await self._new_sender()
+        borrowed = False
+
+        async def work(index: int) -> None:
+            offset = index * DOWN_PART
+            got = await self._get_file(sender, location, offset)
+            if isinstance(got, types.upload.FileCdnRedirect):
+                raise _NoPool
+            expect = min(DOWN_PART, size - offset)
+            if len(got.bytes) != expect:
+                raise TransportPressure("a part came back with the wrong length")
+            # pwrite: parts land at their own offset, in whatever order they arrive.
+            await asyncio.to_thread(os.pwrite, fd, got.bytes, offset)
+
+        try:
+            parts = math.ceil(size / DOWN_PART)
+            await run_parts(parts, work, budget, sleep=asyncio.sleep)
+        finally:
+            with contextlib.suppress(Exception):
+                if borrowed:
+                    await self._client._return_exported_sender(sender)  # noqa: SLF001
+                else:
+                    await sender.disconnect()
+        return size
 
     async def request_code(self, phone: str) -> None:
         with mapped_errors():

@@ -232,7 +232,7 @@ def stream(
                     for attempt in range(6):
                         try:
                             res = await upload_stream(
-                                auth.iter_media_chunks(msg),
+                                lambda fd, _m=msg: auth.fill_memfd(_m, fd),
                                 msg,
                                 dest,
                                 uname=uname,
@@ -275,7 +275,7 @@ def stream(
                         await asyncio.sleep(3)
                         try:
                             res = await upload_stream(
-                                auth.iter_media_chunks(msg),
+                                lambda fd, _m=msg: auth.fill_memfd(_m, fd),
                                 msg,
                                 dest,
                                 uname=uname,

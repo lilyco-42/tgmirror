@@ -137,8 +137,9 @@ def test_upload_stream_uses_folder_share() -> None:
         media = FakeMedia()
         peer_id = None
 
-    async def chunks():
-        yield b"x" * 10
+    async def fill(fd):
+        os.write(fd, b"x" * 10)
+        return 10
 
     import asyncio as _asyncio
     from types import SimpleNamespace
@@ -152,7 +153,7 @@ def test_upload_stream_uses_folder_share() -> None:
     try:
         res = _asyncio.run(
             stream.upload_stream(
-                chunks(), FakeMsg(), "/tg-resources/zyzzz6", share_url="https://pan.quark.cn/s/hi"
+                fill, FakeMsg(), "/tg-resources/zyzzz6", share_url="https://pan.quark.cn/s/hi"
             )
         )
     finally:
@@ -234,10 +235,11 @@ def test_duplicate_filename_gets_suffixed(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(stream, "mark_cursor", fake_mark)
     stream._CLAIMED = set()
 
-    async def chunks():
-        yield b"x" * 4
+    async def fill(fd):
+        os.write(fd, b"x" * 4)
+        return 4
 
-    first = _asyncio.run(stream.upload_stream(chunks(), Msg(), "/d", share_url="u"))
-    second = _asyncio.run(stream.upload_stream(chunks(), Msg(), "/d", share_url="u"))
+    first = _asyncio.run(stream.upload_stream(fill, Msg(), "/d", share_url="u"))
+    second = _asyncio.run(stream.upload_stream(fill, Msg(), "/d", share_url="u"))
     assert first.remote == "/d/same.mp4"
     assert second.remote == "/d/same_7.mp4"
