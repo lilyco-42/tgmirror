@@ -161,6 +161,7 @@ async def run_parts(
     backoff: float = BACKOFF,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     rng: random.Random | None = None,
+    workers_per_file: int | None = None,
 ) -> None:
     """Run ``work(0) .. work(count - 1)``, each under a slot of ``budget``, in parallel.
 
@@ -199,7 +200,12 @@ async def run_parts(
         for index in parts:
             await attempt(index)
 
-    tasks = [asyncio.create_task(worker()) for _ in range(min(count, budget.maximum))]
+    # Several files share one budget, so a file may want fewer workers than the
+    # budget's ceiling; the budget still caps the total across all of them.
+    workers = min(count, budget.maximum)
+    if workers_per_file is not None:
+        workers = min(workers, workers_per_file)
+    tasks = [asyncio.create_task(worker()) for _ in range(workers)]
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
         for task in done:

@@ -1264,7 +1264,14 @@ class TelethonAuth:
 
     def __init__(self, client: TelegramClient) -> None:
         self._client = client
-        self._down_sender: Any = None  # one connection of our own, made on first use
+        # Connection per data centre, kept and reused: a fresh TCP+auth handshake
+        # per file dominated the small-file case.
+        self._stream_senders: dict[int, Any] = {}
+        # ONE request budget for every streaming download: several files move at
+        # once, so the in-flight count must be bounded globally. Per-file budgets
+        # multiplied it and Telegram answered FLOOD_PREMIUM_WAIT (measured: 213
+        # retries in 400 s, throughput halved).
+        self._stream_budget = _budget(6)
 
     async def account(self) -> AccountInfo | None:
         with mapped_errors():
@@ -1316,6 +1323,13 @@ class TelethonAuth:
         )
         return sender
 
+    async def aclose_stream(self) -> None:
+        """Disconnect the kept streaming senders (the session lock is released next)."""
+        senders, self._stream_senders = self._stream_senders, {}
+        for sender in senders.values():
+            with contextlib.suppress(Exception):
+                await sender.disconnect()
+
     async def _get_file(self, sender: object, location: object, offset: int):
         """One GetFile request of a streaming download, transport errors as pressure."""
         try:
@@ -1344,7 +1358,8 @@ class TelethonAuth:
         """
         import os
 
-        budget = _budget(4)  # per transfer; several transfers may run side by side
+        assert self._stream_budget is not None
+        budget = self._stream_budget
         doc = getattr(message, "media", None)
         document = getattr(doc, "document", None)
         size = int(getattr(document, "size", 0) or 0)
@@ -1370,7 +1385,10 @@ class TelethonAuth:
                 os.write(fd, piece)
                 total += len(piece)
             return total
-        sender = await self._new_sender()
+        sender = self._stream_senders.get(home or 0)
+        if sender is None or not sender.is_connected():
+            sender = await self._new_sender()
+            self._stream_senders[home or 0] = sender
         borrowed = False
 
         async def work(index: int) -> None:
@@ -1386,13 +1404,13 @@ class TelethonAuth:
 
         try:
             parts = math.ceil(size / DOWN_PART)
-            await run_parts(parts, work, budget, sleep=asyncio.sleep)
+            await run_parts(
+                parts, work, budget, sleep=asyncio.sleep, workers_per_file=2
+            )
         finally:
-            with contextlib.suppress(Exception):
-                if borrowed:
+            if borrowed:
+                with contextlib.suppress(Exception):
                     await self._client._return_exported_sender(sender)  # noqa: SLF001
-                else:
-                    await sender.disconnect()
         return size
 
     async def request_code(self, phone: str) -> None:
@@ -2641,8 +2659,10 @@ async def telethon_session(
         except sqlite3.OperationalError as exc:  # some other, non-tgmirror process: still clean
             raise SessionBusy("session file is locked by another process") from exc
         gateway = TelethonGateway(client, TransferSettings.of(config.limits))
+        auth = TelethonAuth(client)
         try:
-            yield TelethonAuth(client), gateway
+            yield auth, gateway
         finally:
+            await auth.aclose_stream()
             await gateway.aclose()
             await client.disconnect()
