@@ -122,6 +122,32 @@ ExecStart=%h/work/tgmirror-lilyco/.venv/bin/tgmirror collect @src --dir %h/work/
 - **cryptg**：ARM64 若无 wheel 会回退纯 Python（慢但可用），已装 build-essential 兜底
 - **版权**：只搬运你有权分发的内容，工具本身是传输层
 
+## 7.5 零落盘 stream 命令（2026-12-13 实现并实测）
+
+需求：给两个频道（`t.me/lps999` 安卓黄油、`t.me/zyzzz6` 资源中转群），**完全不写本地磁盘**地
+提取文字链接 + 媒体转存酷夸，并快速返回两种链接（酷夸分享 + TG 原消息）。
+
+- **命令**：`tgmirror lilyco stream <频道> [--dest] [--limit N] [--links-only] [--dry-run] [--days 0]`
+- **零落盘实现**：媒体字节写入匿名 `memfd_create`（`st_nlink=0`，无文件系统路径），
+  子进程经 `/proc/self/fd/N` + `pass_fds` 继承读取 → 酷夸 upload；上传后即 close fd。
+  唯一落盘是幂等游标 `stream_cursor.jsonl`（只有 msg_id + remote 元数据，无媒体字节）。
+- **链接提取**：`bridge/stream.py::extract_links` 正则识别 pan.quark.cn / xunlei / aliyundrive /
+  t.me 等，每条都附 `t.me/c<id>/<msgid>` 原消息链接。
+- **合规改造**：走 `rt.connect()` 复用 tgmirror 的 session lock（防与 `tg-uk` 顶号）、
+  凭据解析和错误映射；`TelethonAuth` 新增 `iter_messages_stream` / `iter_media_chunks`
+  两个受控方法（Telethon 只在 gateway 模块内使用，符合 CLAUDE.md 硬规则 1/10）。
+  `bridge/stream.py` 用 duck typing 判断媒体类型、不 import telethon（硬规则 8，由
+  `test_architecture.py` 强制；全量测试曾据此抓出并修复一次违规）。
+- **实测**：lps999 的 msg#14206（4.1MiB mp4）→ 酷夸分享链接成功；重跑幂等跳过。
+  测试产物（酷夸测试目录、游标）已清理。
+- **快速用法**：
+  - `zyzzz6`（文字网盘链接多）→ `tgmirror lilyco stream zyzzz6 --links-only --limit 200`
+    只提取文字链接，不下载，秒级返回
+  - `lps999`（媒体为主）→ `tgmirror lilyco stream lps999 --dest /tg-resources --limit 50`
+    媒体内存流直传酷夸，返回分享链接
+- **注意**：`--days` 控制分享链接有效期（0=永久）。该命令面向公开频道资源的个人备份，
+  请遵守版权与平台 ToS。
+
 ## 8. 下一步（待确认）
 
 1. 确认 fork 策略：GitHub 建个人 fork 还是本地分支改造

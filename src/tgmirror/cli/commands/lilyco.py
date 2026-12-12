@@ -16,6 +16,12 @@ from tgmirror.bridge.kuake import (
     scan_media,
     upload_backup,
 )
+from tgmirror.bridge.stream import (
+    extract_links,
+    load_cursor,
+    tg_link,
+    upload_stream,
+)
 from tgmirror.cli.errors import run as run_command
 from tgmirror.cli.runtime import Runtime
 
@@ -37,17 +43,23 @@ def _backup_dir(path: Path) -> Path:
 def to_kuake(
     ctx: typer.Context,
     backup_dir: Annotated[
-        Path, typer.Argument(help="tgmirror backup 产出的目录（含 media/）", callback=lambda p: _backup_dir(p))
+        Path,
+        typer.Argument(
+            help="tgmirror backup 产出的目录（含 media/）", callback=lambda p: _backup_dir(p)
+        ),
     ],
     dest: Annotated[
         str, typer.Option("--dest", "-d", help="酷夸网盘目标目录（默认 /tg-resources）")
     ] = "/tg-resources",
-    dry_run: Annotated[bool, typer.Option("--dry-run", help="只列出将要上传的文件，不实际上传")] = False,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="只列出将要上传的文件，不实际上传")
+    ] = False,
     limit: Annotated[
         int | None, typer.Option("--limit", help="本次最多上传 N 个文件（0=不限）")
     ] = None,
     strict: Annotated[
-        bool, typer.Option("--strict-hash", help="用内容 sha256 判重（慢但严格；默认用 size+mtime）")
+        bool,
+        typer.Option("--strict-hash", help="用内容 sha256 判重（慢但严格；默认用 size+mtime）"),
     ] = False,
 ) -> None:
     """把 backup 目录里的媒体文件转存到酷夸网盘（增量、可重复运行）。"""
@@ -83,28 +95,21 @@ async def _upload_async(backup_dir, dest, dry_run, limit, strict):
 
 @lilyco_app.command("collect")
 def collect(
-    ctx: typer.Context,
     src: Annotated[str, typer.Argument(help="源频道，如 @channel 或数字 ID")],
-    backup_dir: Annotated[
-        Path, typer.Argument(help="保存目录（tgmirror backup 格式）")
-    ],
+    backup_dir: Annotated[Path, typer.Argument(help="保存目录（tgmirror backup 格式）")],
     media: Annotated[
         str,
         typer.Option("--media", help="媒体类型，逗号分隔: video,photo,audio,document（默认全部）"),
     ] = "",
     since: Annotated[str, typer.Option("--since", help="只取该日期之后，如 2024-01-01")] = "",
-    to_kuake: Annotated[
-        bool, typer.Option("--to-kuake", help="下载后立刻转存酷夸")
-    ] = False,
+    to_kuake: Annotated[bool, typer.Option("--to-kuake", help="下载后立刻转存酷夸")] = False,
     dest: Annotated[str, typer.Option("--dest", help="酷夸目标目录")] = "/tg-resources",
     dry_run: Annotated[bool, typer.Option("--dry-run", help="转存只 dry-run")] = False,
 ) -> None:
     """一键搜集：封装 tgmirror backup，可选随后转存酷夸。"""
     import asyncio
-    import shutil
     import sys
 
-    rt: Runtime = ctx.obj
     backup_dir = backup_dir.expanduser()
     # 直接用当前 python 的 -m tgmirror 调 backup，避免依赖 PATH；继承环境（含凭据 *_FILE）
     cmd = [sys.executable, "-m", "tgmirror", "backup", src, str(backup_dir), "--yes"]
@@ -128,15 +133,132 @@ def collect(
 
     if to_kuake:
         typer.echo(f"转存酷夸 → {dest}")
-        results = asyncio.run(
-            asyncio.to_thread(upload_backup, backup_dir, dest, dry_run=dry_run)
-        )
+        results = asyncio.run(asyncio.to_thread(upload_backup, backup_dir, dest, dry_run=dry_run))
         ok = sum(1 for r in results if r.ok)
         typer.echo(f"转存: {ok}/{len(results)} 成功")
         for r in [x for x in results if not x.ok][:5]:
             typer.echo(f"  失败: {r.media.path.name} — {r.detail}", err=True)
         if any(not x.ok for x in results):
             raise typer.Exit(code=1)
+
+
+@lilyco_app.command("stream")
+def stream(
+    ctx: typer.Context,
+    channel: Annotated[str, typer.Argument(help="频道用户名或 ID，如 zyzzz6 / lps999")],
+    dest: Annotated[
+        str, typer.Option("--dest", "-d", help="酷夸目标目录（默认 /tg-stream）")
+    ] = "/tg-stream",
+    limit: Annotated[
+        int, typer.Option("--limit", help="最多处理 N 条消息（默认 20；0=全部）")
+    ] = 20,
+    links_only: Annotated[
+        bool, typer.Option("--links-only", help="只提取文字里的网盘链接，不下载媒体")
+    ] = False,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="只列出将要处理的内容")] = False,
+    days: Annotated[int, typer.Option("--days", help="分享链接有效期天数（0=永久）")] = 0,
+    delay: Annotated[
+        float, typer.Option("--delay", help="每条媒体上传后的间隔秒数（默认 1.0，降低限速风险）")
+    ] = 1.0,
+    max_wait: Annotated[
+        int,
+        typer.Option("--max-wait", help="单次 FloodWait 最长等待秒数，超时则跳过该条（默认 300）"),
+    ] = 300,
+) -> None:
+    """零落盘：读频道消息→媒体流内存直传酷夸→返回分享链接+TG原链接。"""
+    import asyncio
+
+    from tgmirror.core.errors import FloodWait, SessionBusy
+
+    rt: Runtime = ctx.obj
+    iter_limit = None if limit == 0 else limit
+
+    async def _run():
+        # Reuse tgmirror's own connection: OS session lock (no double-login),
+        # credentials and error mapping all come for free.
+        async with rt.connect(rt.config()) as conn:
+            auth = conn.auth
+            try:
+                entity = await auth.resolve_entity(channel)
+            except ValueError as exc:
+                typer.echo(f"找不到频道 {channel}: {exc}", err=True)
+                raise typer.Exit(code=2) from None
+            uname = getattr(entity, "username", None)
+            done = load_cursor()
+            seen_ids: set[int] = set()
+            ok_count = 0
+            fail_count = 0
+
+            async for msg in auth.iter_messages_stream(entity, limit=iter_limit):
+                # 1) 文字链接（永远不落盘）
+                links = extract_links(msg.text or "")
+                for url in links:
+                    typer.echo(f"[链接] {url}  ← {tg_link(entity.id, msg.id, uname)}")
+
+                if links_only or not msg.media:
+                    continue
+                if msg.id in done or msg.id in seen_ids:
+                    typer.echo(f"[跳过] msg#{msg.id} 已转存")
+                    continue
+                seen_ids.add(msg.id)
+
+                # FloodWait-safe: wait then retry (cursor keeps it idempotent).
+                res = None
+                for attempt in range(6):
+                    try:
+                        res = await upload_stream(
+                            auth.iter_media_chunks(msg),
+                            msg,
+                            dest,
+                            uname=uname,
+                            entity_id=entity.id,
+                            dry_run=dry_run,
+                            days=days,
+                        )
+                        break
+                    except FloodWait as fw:
+                        wait = int(fw.seconds)
+                        if wait > max_wait:
+                            typer.echo(
+                                f"[限速] msg#{msg.id} 需等 {wait}s > --max-wait {max_wait}s，"
+                                f"跳过（下次重跑会续传）",
+                                err=True,
+                            )
+                            res = None
+                            break
+                        typer.echo(
+                            f"[限速] 等待 {wait}s 后重试 msg#{msg.id}（第 {attempt + 1} 次）",
+                            err=True,
+                        )
+                        await asyncio.sleep(wait + 1)
+
+                if res is None:
+                    fail_count += 1
+                    continue
+                prefix = "[媒体]" if res.ok else "[失败]"
+                line = f"{prefix} msg#{res.msg_id} {res.detail}"
+                if res.share_url:
+                    line += f"\n    酷夸: {res.share_url}"
+                line += f"\n    TG:   {res.tg_url}"
+                typer.echo(line)
+                if res.ok:
+                    ok_count += 1
+                else:
+                    fail_count += 1
+                if delay > 0 and not dry_run:
+                    await asyncio.sleep(delay)
+
+            skipped = len(seen_ids) - ok_count - fail_count
+            typer.echo(f"\n[完成] 成功 {ok_count}，失败 {fail_count}，跳过 {skipped}")
+
+    try:
+        asyncio.run(_run())
+    except SessionBusy:
+        typer.echo("session 已被其它工具占用（如 tg-uk），请先关闭后再运行。", err=True)
+        raise typer.Exit(code=1) from None
+    except Exception as exc:
+        typer.echo(f"stream 失败: {type(exc).__name__}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
 
 @lilyco_app.command("status")

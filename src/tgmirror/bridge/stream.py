@@ -1,0 +1,216 @@
+"""Zero-disk streaming bridge: Telegram media -> memfd -> kuake upload.
+
+Nothing is written to the real filesystem. Media bytes live only in an anonymous
+``memfd_create`` file descriptor, inherited by the kuake child process via
+``/proc/self/fd/N``. The cursor is a tiny JSONL of message ids (metadata only).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+KUAKE_BIN = os.environ.get("KUAKE_BIN", "kuake")
+CURSOR = (
+    Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")))
+    / "tgmirror"
+    / "stream_cursor.jsonl"
+)
+
+# Common Chinese cloud-drive / resource links inside plain message text.
+URL_RE = re.compile(
+    r"https?://[^\s<>\"'）)】\]]+",
+    re.IGNORECASE,
+)
+SHARE_HOSTS = re.compile(
+    r"pan\.quark\.cn|pan\.baidu\.com|www\.aliyundrive\.com|aliendao|"
+    r"pan\.xunlei\.com|www\.123pan\.com|drive\.google\.com|t\.me/\+?[A-Za-z0-9_]+",
+    re.IGNORECASE,
+)
+
+
+def extract_links(text: str) -> list[str]:
+    """Return share/resource URLs found in message text."""
+    if not text:
+        return []
+    out: list[str] = []
+    for url in URL_RE.findall(text):
+        url = url.rstrip(".,;:!?，。；：！？")
+        if SHARE_HOSTS.search(url):
+            out.append(url)
+    return out
+
+
+def load_cursor() -> set[int]:
+    if not CURSOR.exists():
+        return set()
+    done: set[int] = set()
+    for line in CURSOR.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            done.add(int(json.loads(line)["msg_id"]))
+        except (json.JSONDecodeError, KeyError, ValueError):
+            continue
+    return done
+
+
+def mark_cursor(msg_id: int, remote: str) -> None:
+    CURSOR.parent.mkdir(parents=True, exist_ok=True)
+    with CURSOR.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"msg_id": msg_id, "remote": remote}, ensure_ascii=False) + "\n")
+
+
+def media_filename(msg) -> str | None:
+    """Best-effort filename/extension for a Telegram media message.
+
+    Duck-typed on purpose: hard rule 8 forbids importing Telethon outside the
+    gateway module (``tests/unit/test_architecture.py`` enforces this).
+    """
+    media = getattr(msg, "media", None)
+    if media is None:
+        return None
+    doc = getattr(media, "document", None)
+    if doc is not None:  # MessageMediaDocument (also covers video/audio)
+        for attr in getattr(doc, "attributes", []):
+            name = getattr(attr, "file_name", None)
+            if name:
+                return name
+        ext = {"video/mp4": ".mp4", "image/jpeg": ".jpg", "audio/mpeg": ".mp3"}.get(
+            getattr(doc, "mime_type", ""), ".bin"
+        )
+        return f"{msg.id}{ext}"
+    if hasattr(media, "photo"):  # MessageMediaPhoto
+        return f"{msg.id}.jpg"
+    return None
+
+
+def tg_link(entity_id: int, msg_id: int, username: str | None = None) -> str:
+    """Direct link back to the original message."""
+    if username:
+        return f"https://t.me/{username}/{msg_id}"
+    # supergroup/channel: -100<id> -> c<id without -100>
+    cid = str(entity_id)
+    if cid.startswith("-100"):
+        cid = cid[4:]
+    return f"https://t.me/c/{cid}/{msg_id}"
+
+
+@dataclass(slots=True)
+class StreamResult:
+    msg_id: int
+    kind: str
+    remote: str | None
+    share_url: str | None
+    tg_url: str
+    detail: str
+    ok: bool
+
+
+def _kuake_env() -> dict[str, str]:
+    env = os.environ.copy()
+    cfg = Path.home() / ".config" / "kuake" / ".env"
+    if cfg.exists():
+        for line in cfg.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                env.setdefault(k.strip(), v.strip().strip("\"'"))
+    return env
+
+
+async def upload_stream(
+    chunks,
+    msg,
+    dest: str,
+    *,
+    uname: str | None = None,
+    entity_id: int | None = None,
+    dry_run: bool = False,
+    days: int = 0,
+) -> StreamResult:
+    """Stream one media message straight into kuake via memfd. Zero disk writes.
+
+    ``chunks`` is an async iterator of raw media bytes supplied by the gateway's
+    locked client; only the blocking kuake subprocess is offloaded to a thread.
+    """
+    import asyncio
+
+    filename = media_filename(msg)
+    peer = getattr(msg, "peer_id", None)
+    eid = entity_id or getattr(peer, "channel_id", None) or getattr(peer, "user_id", 0)
+    tg = tg_link(eid, msg.id, uname)
+    if not filename:
+        return StreamResult(msg.id, "skip", None, None, tg, "无媒体文件", True)
+    remote = dest.rstrip("/") + "/" + filename
+    if dry_run:
+        return StreamResult(msg.id, "media", remote, None, tg, "dry-run", True)
+
+    fd = os.memfd_create("tg-media", 0)
+    try:
+        async for chunk in chunks:
+            os.write(fd, chunk)
+        total = os.lseek(fd, 0, os.SEEK_CUR)
+        os.lseek(fd, 0, os.SEEK_SET)
+        fd_path = f"/proc/self/fd/{fd}"
+        # Offload ONLY the blocking subprocess; keep the fd open in this thread.
+        proc = await asyncio.to_thread(_run_kuake_upload, fd_path, remote, fd)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            return StreamResult(
+                msg.id,
+                "media",
+                remote,
+                None,
+                tg,
+                detail[-1][:200] if detail else f"exit {proc.returncode}",
+                False,
+            )
+        mark_cursor(msg.id, remote)
+        share = await asyncio.to_thread(create_share, remote, days)
+        return StreamResult(
+            msg.id, "media", remote, share, tg, f"ok ({total / 1048576:.1f} MiB)", True
+        )
+    finally:
+        os.close(fd)
+
+
+def _run_kuake_upload(fd_path: str, remote: str, fd: int):
+    return subprocess.run(
+        [KUAKE_BIN, "upload", fd_path, remote],
+        capture_output=True,
+        text=True,
+        env=_kuake_env(),
+        pass_fds=(fd,),
+        timeout=900,
+        check=False,
+    )
+
+
+def create_share(remote: str, days: int = 0) -> str | None:
+    """Ask kuake for a public share link (permanent by default)."""
+    proc = subprocess.run(
+        [KUAKE_BIN, "share", remote, str(days), "false"],
+        capture_output=True,
+        text=True,
+        env=_kuake_env(),
+        timeout=60,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout).get("data") or {}
+        # Kuark returns share_url / link / short_url in a few shapes.
+        for key in ("share_url", "link", "url", "short_url"):
+            if data.get(key):
+                return str(data[key])
+        if data.get("share_id"):
+            return str(data["share_id"])
+    except json.JSONDecodeError:
+        pass
+    return None

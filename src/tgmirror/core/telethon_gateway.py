@@ -1273,6 +1273,27 @@ class TelethonAuth:
         name = " ".join(p for p in (me.first_name, me.last_name) if p) or (me.username or "")
         return AccountInfo(id=me.id, name=name, username=me.username)
 
+    # --- lilyco zero-disk stream bridge (uses the locked, connected client) -------------
+    async def resolve_entity(self, ref: str):
+        """Resolve a channel ref on the already-connected client."""
+        with mapped_errors():
+            return await self._client.get_entity(ref)
+
+    async def iter_messages_stream(self, entity, limit: int | None):
+        """Yield messages from ``entity`` for the lilyco stream command.
+
+        ``limit=None`` iterates the whole history (used by ``--limit 0``).
+        """
+        with mapped_errors():
+            async for message in self._client.iter_messages(entity, limit=limit):
+                yield message
+
+    async def iter_media_chunks(self, message):
+        """Yield raw media bytes in chunks (never touches the filesystem)."""
+        with mapped_errors():
+            async for chunk in self._client.iter_download(message.media):
+                yield chunk
+
     async def request_code(self, phone: str) -> None:
         with mapped_errors():
             await self._client.send_code_request(phone)
