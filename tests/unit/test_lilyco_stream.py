@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from tgmirror.bridge import stream
-from tgmirror.core.errors import FloodWait
+from tgmirror.core.errors import FileRefExpired, FloodWait
 from tgmirror.core.pool import RequestBudget
 from tgmirror.core.telethon_gateway import DOWN_PART, TelethonAuth
 
@@ -427,3 +427,57 @@ def test_a_message_that_keeps_failing_is_eventually_left_behind(tmp_path, monkey
 
     # The file is a small JSON record, not a copy of anything.
     assert (tmp_path / "stream_failed_chan.json").exists()
+
+
+async def test_an_expired_file_reference_renews_and_keeps_the_bytes() -> None:
+    """A file reference lives about an hour; at 0.2 MiB/s a 1.3 GiB file is two.
+
+    Observed: a 1327 MiB file reached 972 MiB, then every retry answered
+    FILE_REFERENCE_EXPIRED, and the round threw those 972 MiB away. The bytes in
+    the memfd are still valid — only the reference on the message is stale.
+    """
+
+    class Expiring:
+        def __init__(self, blob: bytes) -> None:
+            self.blob = blob
+            self.starts: list[int] = []
+            self.expired_once = False
+
+        def iter_download(self, doc, **kw):  # noqa: ARG002
+            start = kw["offset"]
+            self.starts.append(start)
+
+            async def gen():
+                for at in range(start, len(self.blob), DOWN_PART):
+                    if not self.expired_once and at >= start + 2 * DOWN_PART:
+                        self.expired_once = True
+                        raise FileRefExpired("FILE_REFERENCE_EXPIRED")
+                    yield self.blob[at : at + DOWN_PART]
+
+            return gen()
+
+    class Client(Expiring):
+        async def get_input_entity(self, peer):  # noqa: ARG002
+            return "peer"
+
+        async def get_messages(self, peer, ids):  # noqa: ARG002
+            return [_doc_message(len(self.blob))]
+
+    blob = os.urandom(4 * DOWN_PART + 5)
+    client = Client(blob)
+    auth = object.__new__(TelethonAuth)
+    auth._client = client  # type: ignore[attr-defined]
+    auth._sleep = _no_sleep  # type: ignore[attr-defined]
+    auth._stream_budget = RequestBudget(start=1, maximum=1)  # type: ignore[attr-defined]
+
+    fd = os.memfd_create("test", 0)
+    try:
+        msg = _doc_message(len(blob))
+        msg.peer_id = 1  # type: ignore[attr-defined]
+        msg.id = 7  # type: ignore[attr-defined]
+        assert await TelethonAuth.fill_memfd(auth, msg, fd) == len(blob)
+        # It restarted at the byte the memfd held, not at zero.
+        assert client.starts[0] == 0 and client.starts[1] == 2 * DOWN_PART
+        assert os.pread(fd, len(blob), 0) == blob
+    finally:
+        os.close(fd)
