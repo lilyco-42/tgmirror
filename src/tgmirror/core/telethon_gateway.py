@@ -133,6 +133,11 @@ SERVICE_ALLOWANCE = 10  # service messages a topic's listing may hold besides wh
 _TOPIC_GONE = frozenset({"TOPIC_ID_INVALID", "TopicDeletedError"})
 
 DOWN_PART = 1024 * 1024  # a download request: at most 1 MiB, never across a 1 MiB boundary
+# A chunk that does not arrive in this long is stuck, not slow: at even 0.15
+# MiB/s a 512 KiB chunk lands in ~3 s. Observed a request going silent for 4.5 h
+# with the event loop idle; the timeout lets the loop drop that one request and
+# resume at the last byte that reached the memfd.
+_CHUNK_TIMEOUT = 120.0
 UP_PART = 512 * 1024  # an upload part: at most 512 KiB
 BIG_FILE = 10 * 1024 * 1024  # from here Telegram wants the big-file upload
 MAX_UP_PARTS = 4000  # parts of a big file (2 GB; more only for Premium: not pooled)
@@ -1394,7 +1399,20 @@ class TelethonAuth:
                     # the library's own 512 KiB requests measured 0.30 MiB/s on
                     # this account where 1 MiB requests held 0.17 MiB/s — the
                     # bigger request is throttled harder.
-                    async for chunk in self._client.iter_download(doc, offset=have):
+                    #
+                    # Bound the wait for each chunk. A request can go silent for
+                    # hours (observed: 33 MiB then nothing for 4.5 h, event loop
+                    # idle with every coroutine parked), and with no deadline the
+                    # round never ended. Cancelling a stuck chunk costs nothing:
+                    # the loop resumes at ``have`` on the same fd, so the bytes
+                    # already downloaded stay put.
+                    source = self._client.iter_download(doc, offset=have)
+                    while True:
+                        try:
+                            async with asyncio.timeout(_CHUNK_TIMEOUT):
+                                chunk = await source.__anext__()
+                        except StopAsyncIteration:
+                            break
                         await asyncio.to_thread(os.pwrite, fd, chunk, have)
                         have += len(chunk)
                         wait = 0.0

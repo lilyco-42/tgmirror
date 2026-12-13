@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 
@@ -468,5 +469,55 @@ async def test_the_download_is_given_the_message_so_telethon_can_renew_the_refer
         # The message itself, not ``msg.media``.
         assert client.given == [msg]
         assert os.pread(fd, len(blob), 0) == blob
+    finally:
+        os.close(fd)
+
+
+async def test_a_silent_chunk_times_out_and_resumes(monkeypatch) -> None:
+    """A request that never answers must not hang the round for ever.
+
+    Observed: a download sat at 33 MiB for 4.5 h with the event loop idle — one
+    ``iter_download`` request went silent and no timeout bounded it. Each chunk
+    now has a deadline; a stuck one is dropped and the stream resumes at the
+    last byte that reached the memfd.
+    """
+    import tgmirror.core.telethon_gateway as gw
+
+    monkeypatch.setattr(gw, "_CHUNK_TIMEOUT", 0.3)
+    blob = os.urandom(3 * DOWN_PART)
+
+    class HangsOnce:
+        def __init__(self) -> None:
+            self.starts: list[int] = []
+            self.hung = False
+
+        def iter_download(self, doc, **kw):  # noqa: ARG002
+            start = kw["offset"]
+            self.starts.append(start)
+
+            async def gen():
+                for at in range(start, len(self.blob), DOWN_PART):
+                    if not self.hung and at == start + DOWN_PART:
+                        self.hung = True
+                        await asyncio.sleep(999)  # a request that never answers
+                    yield self.blob[at : at + DOWN_PART]
+
+            return gen()
+
+    client = HangsOnce()
+    client.blob = blob
+    auth = object.__new__(TelethonAuth)
+    auth._client = client  # type: ignore[attr-defined]
+    auth._sleep = _no_sleep  # type: ignore[attr-defined]
+    auth._stream_budget = RequestBudget(start=1, maximum=1)  # type: ignore[attr-defined]
+
+    fd = os.memfd_create("test", 0)
+    try:
+        msg = _doc_message(len(blob))
+        total = await gw.TelethonAuth.fill_memfd(auth, msg, fd)
+        assert total == len(blob)
+        assert os.pread(fd, len(blob), 0) == blob
+        # The retry resumed at the byte that had landed, not from zero.
+        assert client.starts[1] > 0
     finally:
         os.close(fd)
