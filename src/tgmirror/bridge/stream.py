@@ -211,6 +211,7 @@ async def upload_stream(
     days: int = 0,
     idle_timeout: int = 120,
     share_url: str | None = None,
+    on_progress: object = None,
 ) -> StreamResult:
     """Stream one media message straight into kuake via memfd. Zero disk writes.
 
@@ -242,7 +243,13 @@ async def upload_stream(
         # disk) and returns the byte count. Its per-request timeout lives in the
         # gateway; a whole-file deadline here would punish a legitimately big file
         # on a slow link.
-        total = await fill(fd)
+        if on_progress is None:
+            total = await fill(fd)
+        else:
+            # ``fill`` calls back with (bytes in the memfd, total) as each chunk
+            # lands, so the caller's watchdog can tell a slow big file from a
+            # dead transfer.
+            total = await fill(fd, on_progress)
         if not total:
             total = os.lseek(fd, 0, os.SEEK_CUR)
         os.lseek(fd, 0, os.SEEK_SET)

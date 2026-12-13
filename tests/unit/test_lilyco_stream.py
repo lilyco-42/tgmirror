@@ -8,6 +8,9 @@ from pathlib import Path
 import pytest
 
 from tgmirror.bridge import stream
+from tgmirror.core.errors import FloodWait
+from tgmirror.core.pool import RequestBudget
+from tgmirror.core.telethon_gateway import DOWN_PART, TelethonAuth
 
 
 def test_extract_links() -> None:
@@ -281,3 +284,73 @@ def test_safe_watermark_never_crosses_a_failed_message() -> None:
     assert safe_watermark(200, {150}) == 200
     # Several failures: resume above the highest.
     assert safe_watermark(100, {120, 180, 130}) == 181
+
+
+def _doc_message(size: int):
+    """The little of a Telethon message ``fill_memfd`` looks at."""
+
+    class Doc:
+        def __init__(self) -> None:
+            self.size = size
+
+    class Media:
+        def __init__(self) -> None:
+            self.document = Doc()
+
+    class Message:
+        def __init__(self) -> None:
+            self.media = Media()
+
+    return Message()
+
+
+async def _no_sleep(_seconds: float) -> None:
+    return None
+
+
+async def test_a_download_resumes_at_the_first_byte_missing_from_the_memfd() -> None:
+    """A flood or a drop must continue, not start the file again.
+
+    The memfd is thrown away with the process, so losing an hour of a 3 GiB
+    file to a retry means the same file is downloaded again next round, forever.
+    This pins the contract: after a FloodWait the next request starts at the
+    byte the memfd already holds, and the bytes written add up to the file.
+    """
+
+    class Flooded:
+        """iter_download that floods once, then delivers the rest."""
+
+        def __init__(self, blob: bytes) -> None:
+            self.blob = blob
+            self.calls: list[dict] = []
+
+        def iter_download(self, doc, **kw):  # noqa: ARG002
+            self.calls.append(kw)
+            start = kw["offset"]
+
+            async def gen():
+                for at in range(start, len(self.blob), DOWN_PART):
+                    if len(self.calls) == 1 and at >= start + DOWN_PART:
+                        # One chunk landed, then the flood: the retry must keep it.
+                        raise FloodWait(7)
+                    yield self.blob[at : at + DOWN_PART]
+
+            return gen()
+
+    blob = os.urandom(3 * DOWN_PART + 11)
+    client = Flooded(blob)
+    auth = object.__new__(TelethonAuth)
+    auth._client = client  # type: ignore[attr-defined]
+    auth._sleep = _no_sleep  # type: ignore[attr-defined]
+    auth._stream_budget = RequestBudget(start=1, maximum=1)  # type: ignore[attr-defined]
+
+    fd = os.memfd_create("test", 0)
+    try:
+        total = await TelethonAuth.fill_memfd(auth, _doc_message(len(blob)), fd)
+
+        assert total == len(blob)
+        assert os.pread(fd, len(blob), 0) == blob
+        # The retry resumed where the flood left the memfd, not at 0.
+        assert [c["offset"] for c in client.calls] == [0, DOWN_PART]
+    finally:
+        os.close(fd)

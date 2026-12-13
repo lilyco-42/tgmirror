@@ -257,6 +257,17 @@ def stream(
             def stamp() -> None:
                 progress[0] = asyncio.get_running_loop().time()
 
+            def on_bytes(done: int, total: int) -> None:
+                """A downloaded chunk is progress even when no message finishes.
+
+                At the account's throttled rate a 3 GiB file takes hours, and the
+                watchdog used to see only finished messages: it ended the round,
+                the memfd died with it, and the next round started that file
+                again from zero.
+                """
+                if done > 0 and done < total:
+                    stamp()
+
             async def _watchdog() -> None:
                 while True:
                     await asyncio.sleep(max(30, stall_timeout // 4))
@@ -279,7 +290,7 @@ def stream(
                     for attempt in range(6):
                         try:
                             res = await upload_stream(
-                                lambda fd, _m=msg: auth.fill_memfd(_m, fd),
+                                lambda fd, tick=None, _m=msg: auth.fill_memfd(_m, fd, tick),
                                 msg,
                                 dest,
                                 uname=uname,
@@ -288,6 +299,7 @@ def stream(
                                 days=days,
                                 idle_timeout=idle_timeout,
                                 share_url=folder_share,
+                                on_progress=on_bytes,
                             )
                             break
                         except FloodWait as fw:
@@ -322,7 +334,7 @@ def stream(
                         await asyncio.sleep(3)
                         try:
                             res = await upload_stream(
-                                lambda fd, _m=msg: auth.fill_memfd(_m, fd),
+                                lambda fd, tick=None, _m=msg: auth.fill_memfd(_m, fd, tick),
                                 msg,
                                 dest,
                                 uname=uname,
@@ -331,6 +343,7 @@ def stream(
                                 days=days,
                                 idle_timeout=idle_timeout,
                                 share_url=folder_share,
+                                on_progress=on_bytes,
                             )
                         except Exception as exc:
                             typer.echo(
