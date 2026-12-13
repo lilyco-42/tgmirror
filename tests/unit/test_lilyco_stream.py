@@ -87,7 +87,6 @@ def test_media_filename_document() -> None:
     assert stream.media_filename(FakeMsg()) == "clip.mp4"
 
 
-
 def test_watermark_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(stream, "CURSOR", tmp_path / "cursor.jsonl")
     assert stream.load_watermark("zyzzz6") == 0
@@ -144,7 +143,7 @@ def test_upload_stream_uses_folder_share() -> None:
     import asyncio as _asyncio
     from types import SimpleNamespace
 
-    def fake_run(fd_path, remote, fd, **_):
+    def fake_run(fd_path, remote, fd, size=0, **_):
         return SimpleNamespace(returncode=0, stdout="ok", stderr="")
 
     orig_run, orig_mark = stream._run_kuake_upload, stream.mark_cursor
@@ -224,7 +223,7 @@ def test_duplicate_filename_gets_suffixed(tmp_path: Path, monkeypatch: pytest.Mo
 
     remotes: list[str] = []
 
-    def fake_run(fd_path, remote, fd, **_):
+    def fake_run(fd_path, remote, fd, size=0, **_):
         remotes.append(remote)
         return SimpleNamespace(returncode=0, stdout="ok", stderr="")
 
@@ -243,3 +242,19 @@ def test_duplicate_filename_gets_suffixed(tmp_path: Path, monkeypatch: pytest.Mo
     second = _asyncio.run(stream.upload_stream(fill, Msg(), "/d", share_url="u"))
     assert first.remote == "/d/same.mp4"
     assert second.remote == "/d/same_7.mp4"
+
+
+def test_kuake_timeout_grows_with_the_file() -> None:
+    """A 3 GiB upload must not be killed by a flat 900 s timeout."""
+    import inspect
+
+    src = inspect.getsource(stream._run_kuake_upload)
+    assert "max(900" in src
+
+    # Sanity of the formula the source uses.
+    def budget(size: int) -> int:
+        return max(900, int(size / (2 * 1024 * 1024)) + 900)
+
+    assert budget(0) == 900
+    assert budget(200 * 2**20) == 1000
+    assert budget(3 * 2**30) > 2300

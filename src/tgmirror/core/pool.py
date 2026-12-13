@@ -27,7 +27,7 @@ import itertools
 import logging
 import random
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 
 from tgmirror.core.errors import FloodWait, Transient, TransportPressure
 
@@ -162,6 +162,7 @@ async def run_parts(
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     rng: random.Random | None = None,
     workers_per_file: int | None = None,
+    indices: Iterable[int] | None = None,
 ) -> None:
     """Run ``work(0) .. work(count - 1)``, each under a slot of ``budget``, in parallel.
 
@@ -176,7 +177,10 @@ async def run_parts(
     if count <= 0:
         return
     jitter = rng or random.Random()  # noqa: S311 - a wait's jitter, not security
-    parts = iter(range(count))
+    # ``indices`` lets a caller retry only the parts that are still missing (a
+    # resumed transfer); by default every part is done once.
+    wanted = sorted(indices) if indices is not None else list(range(count))
+    parts = iter(wanted)
 
     async def attempt(index: int) -> None:
         for tries in range(attempts):
@@ -202,7 +206,7 @@ async def run_parts(
 
     # Several files share one budget, so a file may want fewer workers than the
     # budget's ceiling; the budget still caps the total across all of them.
-    workers = min(count, budget.maximum)
+    workers = min(len(wanted), budget.maximum)
     if workers_per_file is not None:
         workers = min(workers, workers_per_file)
     tasks = [asyncio.create_task(worker()) for _ in range(workers)]

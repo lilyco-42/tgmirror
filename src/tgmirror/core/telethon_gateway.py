@@ -137,6 +137,12 @@ UP_PART = 512 * 1024  # an upload part: at most 512 KiB
 BIG_FILE = 10 * 1024 * 1024  # from here Telegram wants the big-file upload
 MAX_UP_PARTS = 4000  # parts of a big file (2 GB; more only for Premium: not pooled)
 START_REQUESTS = 2  # requests in flight a budget starts with
+# Cross-DC streaming: extra connections per file. Measured (home dc 4, files on dc 5):
+# 1 connection is capped at 1.83 MiB/s with no flood, and the account as a whole
+# saturates around 3.8 MiB/s however many connections are opened — so extra
+# connections help only until that ceiling, and each one is another chance to
+# meet FLOOD_PREMIUM_WAIT. Tunable for the experiment that chose 0.
+_STREAM_EXTRA_CONNECTIONS = 2
 
 
 def _budget(maximum: int) -> RequestBudget | None:
@@ -1331,14 +1337,23 @@ class TelethonAuth:
                 await sender.disconnect()
 
     async def _get_file(self, sender: object, location: object, offset: int):
-        """One GetFile request of a streaming download, transport errors as pressure."""
+        """One GetFile request of a streaming download, transport errors as pressure.
+
+        The timeout is generous on purpose. A 1 MiB part over a cross-DC connection
+        measured 1.8 MiB/s, so 30 s was cutting off parts that were merely slow;
+        the cut became a ``Transient``, which ``run_parts`` treats as server
+        pushback and answers by halving the in-flight count — the transfer got
+        stuck at one request in flight over its own timeouts (observed: a 1327 MiB
+        file made no progress for 374 s while the same file downloaded at
+        3.75 MiB/s with three connections outside this path).
+        """
         try:
             with mapped_errors():
                 return await asyncio.wait_for(
                     self._client._call(  # noqa: SLF001
                         sender, GetFileRequest(location, offset=offset, limit=DOWN_PART)
                     ),
-                    30.0,
+                    120.0,
                 )
         except InvalidBufferError as exc:  # code 429: Telegram's flood at transport level
             raise TransportPressure(f"transport error {exc.code}", flood=exc.code == 429) from exc
@@ -1372,28 +1387,43 @@ class TelethonAuth:
 
         dc_id, location = utils.get_input_location(doc)
         home = self._client.session.dc_id
-        # One connection per transfer: several files download at once, and a
-        # sender multiplexes requests but is not meant to be driven by many
+        # One connection per transfer, never shared between concurrent files: a
+        # sender multiplexes its requests but is not meant to be driven by many
         # independent transfers (observed: KeyError inside its pending map).
-        # A file on another data centre must go through an exported sender or
-        # Telegram answers FILE_MIGRATE and every part fails.
-        if dc_id is not None and dc_id != home:
-            # Cross-DC file: let Telethon handle the export/migrate dance, which
-            # also retries after FILE_MIGRATE; our own sender would just fail.
-            total = 0
-            async for piece in self._client.iter_download(doc):
-                os.write(fd, piece)
-                total += len(piece)
-            return total
-        sender = self._stream_senders.get(home or 0)
-        if sender is None or not sender.is_connected():
-            sender = await self._new_sender()
-            self._stream_senders[home or 0] = sender
-        borrowed = False
+        #
+        # A file living in another data centre must be fetched through an
+        # *exported* sender of that centre, or Telegram answers FILE_MIGRATE and
+        # every part fails. Measured on this account (home dc 4, files on dc 5):
+        # that centre is capped *per connection* at 1.83 MiB/s with no flood at
+        # all, so one connection is slow but three run at 3.95 MiB/s total. That
+        # is why the cross-DC path alternates between three exported senders
+        # instead of using Telethon's own single-connection iter_download, which
+        # both caps the speed and retried whole files after every FloodWait.
+        borrowed = dc_id is not None and dc_id != home
+        if borrowed:
+            sender = await self._client._borrow_exported_sender(dc_id)  # noqa: SLF001
+        else:
+            sender = self._stream_senders.get(home or 0)
+            if sender is None or not sender.is_connected():
+                sender = await self._new_sender()
+                self._stream_senders[home or 0] = sender
+
+        # A cross-DC centre is capped per connection, so give the parts of this
+        # file a couple of extra connections of that centre to spread over. The
+        # shared request budget still bounds the total across every file.
+        extra: list[Any] = []
+        if borrowed and _STREAM_EXTRA_CONNECTIONS:
+            for _ in range(_STREAM_EXTRA_CONNECTIONS):
+                extra.append(
+                    await self._client._borrow_exported_sender(dc_id)  # noqa: SLF001
+                )
+        senders = [sender, *extra]
+        turn = itertools.count()
 
         async def work(index: int) -> None:
             offset = index * DOWN_PART
-            got = await self._get_file(sender, location, offset)
+            chosen = senders[next(turn) % len(senders)]
+            got = await self._get_file(chosen, location, offset)
             if isinstance(got, types.upload.FileCdnRedirect):
                 raise _NoPool
             expect = min(DOWN_PART, size - offset)
@@ -1401,16 +1431,48 @@ class TelethonAuth:
                 raise TransportPressure("a part came back with the wrong length")
             # pwrite: parts land at their own offset, in whatever order they arrive.
             await asyncio.to_thread(os.pwrite, fd, got.bytes, offset)
+            landed.add(index)
 
+        parts = math.ceil(size / DOWN_PART)
+        landed: set[int] = set()
         try:
-            parts = math.ceil(size / DOWN_PART)
-            await run_parts(
-                parts, work, budget, sleep=asyncio.sleep, workers_per_file=2
-            )
+            # A FloodWait ends one attempt of the whole transfer. Because the
+            # parts land at their own offsets in the memfd, an attempt after a
+            # wait only fetches what is still missing — before this, every
+            # FloodWait threw the downloaded bytes away and started over, which
+            # then flooded again (measured: 6 retries, 20 waits, 5 files in
+            # 400 s). Waits grow while Telegram keeps pushing back.
+            wait = 0.0
+            for attempt in range(6):
+                # Re-read ``landed`` every attempt: a FloodWait cancels whatever
+                # was in flight, so the missing set must be recomputed from what
+                # actually reached the memfd (never from the previous attempt).
+                missing = [i for i in range(parts) if i not in landed]
+                if not missing:
+                    break
+                if attempt:
+                    await asyncio.sleep(wait + 1)
+                try:
+                    await run_parts(
+                        parts,
+                        work,
+                        budget,
+                        sleep=asyncio.sleep,
+                        workers_per_file=min(3, len(senders)),
+                        indices=missing,
+                    )
+                except FloodWait as exc:
+                    wait = max(wait * 2, min(float(exc.seconds or 1), 60.0))
+                    if attempt == 5:
+                        raise
+            missing = [i for i in range(parts) if i not in landed]
+            if missing:
+                raise Transient(f"{len(missing)} parts never arrived")
         finally:
             if borrowed:
-                with contextlib.suppress(Exception):
-                    await self._client._return_exported_sender(sender)  # noqa: SLF001
+                for one in senders:
+                    with contextlib.suppress(Exception):
+                        await self._client._return_exported_sender(one)  # noqa: SLF001
         return size
 
     async def request_code(self, phone: str) -> None:

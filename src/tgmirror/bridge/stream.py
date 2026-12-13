@@ -248,7 +248,7 @@ async def upload_stream(
         os.lseek(fd, 0, os.SEEK_SET)
         fd_path = f"/proc/self/fd/{fd}"
         # Offload ONLY the blocking subprocess; keep the fd open in this thread.
-        proc = await asyncio.to_thread(_run_kuake_upload, fd_path, remote, fd)
+        proc = await asyncio.to_thread(_run_kuake_upload, fd_path, remote, fd, total)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip().splitlines()
             return StreamResult(
@@ -274,7 +274,7 @@ async def upload_stream(
         os.close(fd)
 
 
-def _run_kuake_upload(fd_path: str, remote: str, fd: int):
+def _run_kuake_upload(fd_path: str, remote: str, fd: int, size: int = 0):
     return subprocess.run(
         # Parallel parts matter for big files: measured 1.5 MiB/s serial,
         # 3.0 MiB/s at 8 (a 200 MiB file: 132 s -> 67 s).
@@ -283,7 +283,10 @@ def _run_kuake_upload(fd_path: str, remote: str, fd: int):
         text=True,
         env=_kuake_env(),
         pass_fds=(fd,),
-        timeout=900,
+        # Called with the file's size so a big one gets room: kuake manages
+        # ~3 MiB/s, so 900 s would kill a 3 GiB file. A floor of 900 s and
+        # 2 MiB/s of slack after that is generous without being unbounded.
+        timeout=max(900, int(size / (2 * 1024 * 1024)) + 900),
         check=False,
     )
 

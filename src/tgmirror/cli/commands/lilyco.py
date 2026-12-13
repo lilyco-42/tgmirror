@@ -5,6 +5,7 @@ This is a thin layer. tgmirror core stays untouched; see ``bridge/kuake.py``.
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 from pathlib import Path
 from typing import Annotated
@@ -177,6 +178,13 @@ def stream(
         int,
         typer.Option("--run-timeout", help="整轮运行硬超时秒数，超时退出以便续跑（默认 1800）"),
     ] = 1800,
+    stall_timeout: Annotated[
+        int,
+        typer.Option(
+            "--stall-timeout",
+            help="整轮无任何进展多少秒后主动结束本轮（续跑不丢进度；默认 900）",
+        ),
+    ] = 900,
     mem_budget: Annotated[
         int,
         typer.Option(
@@ -220,6 +228,28 @@ def stream(
                     typer.echo(f"[分享] 目录链接: {folder_share}", err=True)
             lowest_seen = offset_id
             walked = 0  # messages visited this round (for periodic watermark saves)
+            # Progress watchdog. Every wait inside the round is bounded, but a
+            # combination of them (a sender that answers nothing, a queue that
+            # never empties) could still leave the process idling forever with
+            # nothing in the log — observed once, for hours. "Progress" is a
+            # finished message or a moved watermark; if neither happens for
+            # --stall-timeout, the round ends and the runner resumes from the
+            # watermark that is already on disk.
+            progress = [asyncio.get_running_loop().time()]
+
+            def stamp() -> None:
+                progress[0] = asyncio.get_running_loop().time()
+
+            async def _watchdog() -> None:
+                while True:
+                    await asyncio.sleep(max(30, stall_timeout // 4))
+                    idle = asyncio.get_running_loop().time() - progress[0]
+                    if idle > stall_timeout:
+                        typer.echo(
+                            f"[看门狗] {int(idle)}s 无任何进展，结束本轮以便续跑",
+                            err=True,
+                        )
+                        return
 
             tasks: set[asyncio.Task] = set()
             in_flight_bytes = 0
@@ -302,6 +332,7 @@ def stream(
                     typer.echo(line)
                     if res.ok:
                         ok_count += 1
+                        stamp()
                         if delay > 0 and not dry_run:
                             await asyncio.sleep(delay)
                     else:
@@ -318,52 +349,81 @@ def stream(
                     await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
 
             stream_iter = auth.iter_messages_stream(entity, limit=iter_limit, offset_id=offset_id)
-            async for msg in stream_iter:
-                # Every message is walked newest→oldest: track the lowest id seen
-                # so a resume starts here instead of re-walking the whole history.
-                lowest_seen = msg.id
-                walked += 1
-                # Save the resume point every 50 messages (survives --run-timeout).
-                if walked % 50 == 0:
-                    save_watermark(channel, lowest_seen)
-                # 1) 文字链接（永远不落盘）
-                links = extract_links(msg.text or "")
-                for url in links:
-                    typer.echo(f"[链接] {url}  ← {tg_link(entity.id, msg.id, uname)}")
 
-                if links_only or not msg.media:
-                    continue
-                if msg.id in done or msg.id in seen_ids:
-                    typer.echo(f"[跳过] msg#{msg.id} 已转存")
-                    continue
-                # A web-page preview also carries `msg.media`, but there is no file to move.
-                if media_filename(msg) is None:
+            # A round must never end silently. Waiting for the next history message
+            # is bounded: observation was every retry exhausted, then the whole
+            # process idling in epoll_wait with no memfd and no kuake child for
+            # hours. A stall ends the round so the runner resumes from the watermark.
+            async def _bounded(source, idle: float):
+                iterator = source.__aiter__()
+                while True:
+                    try:
+                        # Bound the wait for the next message: a dead connection
+                        # otherwise idles here forever with nothing logged.
+                        async with asyncio.timeout(idle):
+                            item = await iterator.__anext__()
+                    except StopAsyncIteration:
+                        return
+                    yield item
+
+            dog = asyncio.create_task(_watchdog())
+            try:
+                async for msg in _bounded(stream_iter, idle_timeout):
+                    # Every message is walked newest→oldest: track the lowest id seen
+                    # so a resume starts here instead of re-walking the whole history.
+                    lowest_seen = msg.id
+                    walked += 1
+                    stamp()
+                    # Save the resume point every 50 messages (survives --run-timeout).
+                    if walked % 50 == 0:
+                        save_watermark(channel, lowest_seen)
+                    # 1) 文字链接（永远不落盘）
+                    links = extract_links(msg.text or "")
+                    for url in links:
+                        typer.echo(f"[链接] {url}  ← {tg_link(entity.id, msg.id, uname)}")
+
+                    if links_only or not msg.media:
+                        continue
+                    if msg.id in done or msg.id in seen_ids:
+                        typer.echo(f"[跳过] msg#{msg.id} 已转存")
+                        continue
+                    # A web-page preview also carries `msg.media`, but there is no file to move.
+                    if media_filename(msg) is None:
+                        seen_ids.add(msg.id)
+                        continue
                     seen_ids.add(msg.id)
-                    continue
-                seen_ids.add(msg.id)
 
-                # --- bounded concurrency: downloads/kuake uploads run in parallel,
-                # but every in-flight file lives in a memfd (i.e. RAM), so a byte
-                # budget and a "big file alone" rule keep memory predictable.
-                size = media_size(msg)
-                if size > big_file_bytes:
-                    # A big file must not stall the queue behind it: let the small
-                    # files already downloading finish, then start it alone.
-                    while tasks:
+                    # --- bounded concurrency: downloads/kuake uploads run in parallel,
+                    # but every in-flight file lives in a memfd (i.e. RAM), so a byte
+                    # budget and a "big file alone" rule keep memory predictable.
+                    size = media_size(msg)
+                    if size > big_file_bytes:
+                        # A big file must not stall the queue behind it: let the small
+                        # files already downloading finish, then start it alone.
+                        while tasks:
+                            await _wait_one()
+                    while in_flight_bytes + size > mem_budget_bytes and tasks:
                         await _wait_one()
-                while in_flight_bytes + size > mem_budget_bytes and tasks:
-                    await _wait_one()
-                in_flight_bytes += size
-                task = asyncio.create_task(process(msg, size))
-                tasks.add(task)
-                task.add_done_callback(tasks.discard)
+                    in_flight_bytes += size
+                    task = asyncio.create_task(process(msg, size))
+                    tasks.add(task)
+                    task.add_done_callback(tasks.discard)
 
-                # Barrier every 50 messages: watermark may only advance once
-                # everything above it has really finished (safe on crash).
-                if walked % 50 == 0:
-                    await _drain()
-                    save_watermark(channel, lowest_seen)
+                    # Barrier every 50 messages: watermark may only advance once
+                    # everything above it has really finished (safe on crash).
+                    if walked % 50 == 0:
+                        await _drain()
+                        save_watermark(channel, lowest_seen)
 
+            except TimeoutError:
+                typer.echo(
+                    f"[超时] {idle_timeout}s 收不到下一条历史消息，结束本轮以便续跑",
+                    err=True,
+                )
+            finally:
+                dog.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await dog
             await _drain()
             skipped = len(seen_ids) - ok_count - fail_count
             # Persist the resume point so the next round continues from here.
