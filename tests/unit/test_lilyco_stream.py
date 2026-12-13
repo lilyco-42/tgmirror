@@ -400,3 +400,30 @@ async def test_a_retry_resumes_from_what_the_memfd_already_holds() -> None:
         assert os.pread(fd, len(blob), 0) == blob
     finally:
         os.close(fd)
+
+
+def test_a_message_that_keeps_failing_is_eventually_left_behind(tmp_path, monkeypatch) -> None:
+    """One poison message must not pin the watermark for ever.
+
+    The watermark may not cross a failed message (that would lose the file), but
+    a message that can never succeed would then pin it for good: every round
+    retries the same file, the runner sees no progress twice, and the rest of the
+    channel is never reached. Failures are counted so the walk can cross it.
+    """
+    monkeypatch.setattr(stream, "CURSOR", tmp_path / "cursor.jsonl")
+
+    assert stream.load_failures("chan") == {}
+    assert stream.record_failure("chan", 42) == 1
+    assert stream.record_failure("chan", 42) == 2
+    assert stream.load_failures("chan") == {42: 2}
+
+    # A different message is counted apart from it.
+    assert stream.record_failure("chan", 43) == 1
+    assert stream.load_failures("chan") == {42: 2, 43: 1}
+
+    # Finally going through forgets the failures, so it is not crossed later.
+    stream.clear_failure("chan", 42)
+    assert stream.load_failures("chan") == {43: 1}
+
+    # The file is a small JSON record, not a copy of anything.
+    assert (tmp_path / "stream_failed_chan.json").exists()

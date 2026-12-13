@@ -18,11 +18,14 @@ from tgmirror.bridge.kuake import (
     upload_backup,
 )
 from tgmirror.bridge.stream import (
+    clear_failure,
     extract_links,
     load_cursor,
+    load_failures,
     load_watermark,
     media_filename,
     media_size,
+    record_failure,
     save_watermark,
     share_folder_link,
     tg_link,
@@ -176,8 +179,18 @@ def stream(
     ] = 120,
     run_timeout: Annotated[
         int,
-        typer.Option("--run-timeout", help="整轮运行硬超时秒数，超时退出以便续跑（默认 1800）"),
+        typer.Option(
+            "--run-timeout",
+            help="本轮接收新消息的截止秒数（到点不再开新消息，在途文件继续跑完；默认 1800）",
+        ),
     ] = 1800,
+    give_up_after: Annotated[
+        int,
+        typer.Option(
+            "--give-up-after",
+            help="同一条消息连续失败多少轮后跳过它，避免一条坏消息卡死整条流水线（默认 5）",
+        ),
+    ] = 5,
     stall_timeout: Annotated[
         int,
         typer.Option(
@@ -223,6 +236,13 @@ def stream(
             # kept meeting FLOOD_PREMIUM_WAIT was skipped and the watermark moved
             # below it, so the next round never looked at it again).
             failed_ids: set[int] = set()
+            # A message that fails in this many rounds is left behind instead of
+            # being retried forever. Without this, one poison message pins the
+            # watermark above it and every later round re-reads the same file:
+            # the runner sees "no progress" twice and gives up, and the rest of
+            # the channel is never reached.
+            max_failed_rounds = max(1, int(give_up_after))
+            prior_failures = load_failures(channel)
             offset_id = load_watermark(channel)
             if offset_id:
                 typer.echo(f"从水位线续跑（offset_id={offset_id}，跳过更新的历史）", err=True)
@@ -369,6 +389,7 @@ def stream(
                     if res is None:
                         fail_count += 1
                         failed_ids.add(msg.id)
+                        record_failure(channel, msg.id)
                         return
                     prefix = "[媒体]" if res.ok else "[失败]"
                     line = f"{prefix} msg#{res.msg_id} {res.detail}"
@@ -378,6 +399,7 @@ def stream(
                     typer.echo(line)
                     if res.ok:
                         ok_count += 1
+                        clear_failure(channel, msg.id)
                         stamp()
                         if delay > 0 and not dry_run:
                             await asyncio.sleep(delay)
@@ -443,6 +465,14 @@ def stream(
                         continue
                     if msg.id in done or msg.id in seen_ids:
                         typer.echo(f"[跳过] msg#{msg.id} 已转存")
+                        continue
+                    if prior_failures.get(msg.id, 0) >= max_failed_rounds:
+                        typer.echo(
+                            f"[放弃] msg#{msg.id} 已失败 {prior_failures[msg.id]} 轮，"
+                            f"跳过（见 stream_failed_*.json）",
+                            err=True,
+                        )
+                        seen_ids.add(msg.id)
                         continue
                     # A web-page preview also carries `msg.media`, but there is no file to move.
                     if media_filename(msg) is None:

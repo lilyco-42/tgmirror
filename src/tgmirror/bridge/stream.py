@@ -115,6 +115,43 @@ def save_watermark(channel: str, offset_id: int) -> None:
     p.write_text(json.dumps({"offset_id": int(offset_id)}), encoding="utf-8")
 
 
+def _failures_path(channel: str) -> Path:
+    """Per-channel record of messages that failed, and how often."""
+    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in channel)
+    return CURSOR.parent / f"stream_failed_{safe}.json"
+
+
+def load_failures(channel: str) -> dict[int, int]:
+    """Message id -> number of rounds it has failed in."""
+    p = _failures_path(channel)
+    if not p.exists():
+        return {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        return {int(k): int(v) for k, v in raw.items()}
+    except (json.JSONDecodeError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def record_failure(channel: str, msg_id: int) -> int:
+    """Count one more round this message failed; returns the new count."""
+    counts = load_failures(channel)
+    counts[msg_id] = counts.get(msg_id, 0) + 1
+    p = _failures_path(channel)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({str(k): v for k, v in sorted(counts.items())}), encoding="utf-8")
+    return counts[msg_id]
+
+
+def clear_failure(channel: str, msg_id: int) -> None:
+    """Forget a message's failures once it has finally gone through."""
+    counts = load_failures(channel)
+    if counts.pop(msg_id, None) is None:
+        return
+    p = _failures_path(channel)
+    p.write_text(json.dumps({str(k): v for k, v in sorted(counts.items())}), encoding="utf-8")
+
+
 def media_size(msg) -> int:
     """Best-effort size in bytes of a message's media (0 when unknown).
 
