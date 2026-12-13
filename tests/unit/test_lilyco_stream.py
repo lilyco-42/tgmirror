@@ -354,3 +354,49 @@ async def test_a_download_resumes_at_the_first_byte_missing_from_the_memfd() -> 
         assert [c["offset"] for c in client.calls] == [0, DOWN_PART]
     finally:
         os.close(fd)
+
+
+async def test_a_retry_resumes_from_what_the_memfd_already_holds() -> None:
+    """The memfd survives a retry, so the second attempt must not refetch bytes.
+
+    ``process`` calls ``fill`` again after a dropped connection, handing it a
+    fresh call against the SAME fd. Reading from zero there threw away every
+    byte already downloaded — at the account's throttled rate that is hours.
+    """
+
+    class Once:
+        """Delivers everything from the requested offset, recording each start."""
+
+        def __init__(self, blob: bytes) -> None:
+            self.blob = blob
+            self.starts: list[int] = []
+
+        def iter_download(self, doc, **kw):  # noqa: ARG002
+            start = kw["offset"]
+            self.starts.append(start)
+
+            async def gen():
+                for at in range(start, len(self.blob), DOWN_PART):
+                    yield self.blob[at : at + DOWN_PART]
+
+            return gen()
+
+    blob = os.urandom(2 * DOWN_PART + 7)
+    client = Once(blob)
+    auth = object.__new__(TelethonAuth)
+    auth._client = client  # type: ignore[attr-defined]
+    auth._sleep = _no_sleep  # type: ignore[attr-defined]
+    auth._stream_budget = RequestBudget(start=1, maximum=1)  # type: ignore[attr-defined]
+
+    fd = os.memfd_create("test", 0)
+    try:
+        msg = _doc_message(len(blob))
+        assert await TelethonAuth.fill_memfd(auth, msg, fd) == len(blob)
+        # A second call on the same fd has nothing left to fetch.
+        assert await TelethonAuth.fill_memfd(auth, msg, fd) == len(blob)
+
+        # No second request at all: the fd already holds the whole file.
+        assert client.starts == [0]
+        assert os.pread(fd, len(blob), 0) == blob
+    finally:
+        os.close(fd)

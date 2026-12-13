@@ -1371,7 +1371,10 @@ class TelethonAuth:
         import os
 
         wait = 0.0
-        have = 0  # bytes written to the memfd, so also the resume point
+        # Resume from what the memfd already holds, not from zero: a retry after
+        # a dropped connection used to re-download the whole file even though
+        # every byte it had was still there.
+        have = os.fstat(fd).st_size if hasattr(os, "fstat") else 0
         for attempt in range(8):
             if have >= size:
                 return
