@@ -242,6 +242,11 @@ def stream(
             # --stall-timeout, the round ends and the runner resumes from the
             # watermark that is already on disk.
             progress = [asyncio.get_running_loop().time()]
+            deadline = asyncio.get_running_loop().time() + run_timeout
+
+            def _past_deadline() -> bool:
+                """True once the round should take no new work (in-flight continues)."""
+                return stalled[0] or asyncio.get_running_loop().time() >= deadline
 
             def safe_watermark(lowest: int) -> int:
                 """The resume point, never below a message whose media failed.
@@ -268,15 +273,25 @@ def stream(
                 if done > 0 and done < total:
                     stamp()
 
+            stalled = [False]
+
             async def _watchdog() -> None:
+                """Stop taking new work when nothing at all has moved for a while.
+
+                Returning was not enough: the round kept walking history because
+                only the hard --run-timeout ever ended it. Setting ``stalled``
+                feeds the same soft deadline as that timeout, so a genuinely dead
+                transfer ends the round while a slow big file keeps its bytes.
+                """
                 while True:
                     await asyncio.sleep(max(30, stall_timeout // 4))
                     idle = asyncio.get_running_loop().time() - progress[0]
                     if idle > stall_timeout:
                         typer.echo(
-                            f"[看门狗] {int(idle)}s 无任何进展，结束本轮以便续跑",
+                            f"[看门狗] {int(idle)}s 无任何进展，本轮不再接收新消息",
                             err=True,
                         )
+                        stalled[0] = True
                         return
 
             tasks: set[asyncio.Task] = set()
@@ -400,6 +415,17 @@ def stream(
             dog = asyncio.create_task(_watchdog())
             try:
                 async for msg in _bounded(stream_iter, idle_timeout):
+                    # --run-timeout is a soft deadline: no new message starts
+                    # after it, but a file already downloading is not cancelled.
+                    # A hard cancel threw away hours of a big file (the memfd
+                    # dies with the process) at the account's throttled rate,
+                    # and the next round began the same file at zero.
+                    if _past_deadline():
+                        typer.echo(
+                            "[截止] 到本轮截止时间，不再接收新消息，等在途文件完成",
+                            err=True,
+                        )
+                        break
                     # Every message is walked newest→oldest: track the lowest id seen
                     # so a resume starts here instead of re-walking the whole history.
                     lowest_seen = msg.id
@@ -466,9 +492,11 @@ def stream(
             )
 
     try:
-        asyncio.run(asyncio.wait_for(_run(), timeout=run_timeout))
+        asyncio.run(_run())
     except TimeoutError:
-        typer.echo(f"[超时] 本轮超过 {run_timeout}s 未完成，退出以便续跑（游标已保存）", err=True)
+        # --run-timeout is not a hard cancel any more (see the deadline in the
+        # walk); this is the idle timeout on reading history.
+        typer.echo("[超时] 读取历史消息超时，退出以便续跑（游标已保存）", err=True)
         raise typer.Exit(code=3) from None
     except SessionBusy:
         typer.echo("session 已被其它工具占用（如 tg-uk），请先关闭后再运行。", err=True)

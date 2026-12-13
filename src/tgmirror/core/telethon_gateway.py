@@ -1379,13 +1379,13 @@ class TelethonAuth:
                 await self._sleep(wait + 1)
             try:
                 with mapped_errors():
-                    async for chunk in self._client.iter_download(
-                        doc,
-                        offset=have,
-                        limit=-(-(size - have) // DOWN_PART),
-                        chunk_size=DOWN_PART,
-                        request_size=DOWN_PART,
-                    ):
+                    # No ``limit``: a resume wants the file from ``have`` to its
+                    # end, and passing a request count here is how a stretch
+                    # silently fetched half of itself. No ``chunk_size`` either:
+                    # the library's own 512 KiB requests measured 0.30 MiB/s on
+                    # this account where 1 MiB requests held 0.17 MiB/s — the
+                    # bigger request is throttled harder.
+                    async for chunk in self._client.iter_download(doc, offset=have):
                         await asyncio.to_thread(os.pwrite, fd, chunk, have)
                         have += len(chunk)
                         wait = 0.0
