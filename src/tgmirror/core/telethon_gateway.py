@@ -1355,36 +1355,15 @@ class TelethonAuth:
 
         # The budget bounds how many files stream at once: that, not the request
         # pattern inside one file, is what the account tolerates.
-        media = doc
         async with budget.slot():
-            for attempt in range(4):
-                try:
-                    await self._fill_stream(media, fd, size, progress)
-                    return size
-                except FileRefExpired:
-                    # A file reference lasts about an hour, and at this account's
-                    # throttled rate a 1.3 GiB file takes two: the download ran
-                    # out of reference three quarters of the way through and the
-                    # bytes already in the memfd were all it had. Re-read the
-                    # message for a fresh reference and continue from there.
-                    if attempt == 3:
-                        raise
-                    fresh = await self._reread_media(message)
-                    if fresh is None:
-                        raise
-                    media = fresh
-            return size
-
-    async def _reread_media(self, message):
-        """Fetch the message again for a fresh file reference (or ``None``)."""
-        try:
-            with mapped_errors():
-                peer = await self._client.get_input_entity(message.peer_id)
-                fresh = await self._client.get_messages(peer, ids=[message.id])
-        except Exception:  # noqa: BLE001 - any failure means "no fresh reference"
-            return None
-        one = fresh[0] if fresh else None
-        return getattr(one, "media", None) if one is not None else None
+            # ``message``, not ``message.media``: Telethon renews an expired file
+            # reference by itself, but only when it is given the message it came
+            # from (``_msg_data`` in its download code). Passing the bare media
+            # made it raise FileReferenceExpired instead — and a reference lasts
+            # about an hour while a 1.3 GiB file needs two at this account's
+            # throttled rate, so the big files could never finish.
+            await self._fill_stream(message, fd, size, progress)
+        return size
 
     async def _fill_stream(self, doc: object, fd: int, size: int, progress: object = None) -> None:
         """Read ``doc`` into ``fd`` front to back, resuming where it stopped.
