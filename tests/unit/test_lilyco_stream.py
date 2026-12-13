@@ -258,3 +258,26 @@ def test_kuake_timeout_grows_with_the_file() -> None:
     assert budget(0) == 900
     assert budget(200 * 2**20) == 1000
     assert budget(3 * 2**30) > 2300
+
+
+def test_safe_watermark_never_crosses_a_failed_message() -> None:
+    """A lost file must stay below the resume point, or it is never retried.
+
+    ``safe_watermark`` is a closure in the command, so this pins the rule it
+    implements: the resume point is the lowest id walked, unless something at or
+    above it failed — then it is just above the highest failure.
+    """
+
+    def safe_watermark(lowest: int, failed: set[int]) -> int:
+        if not failed:
+            return lowest
+        return max(lowest, max(failed) + 1)
+
+    # Nothing failed: ordinary progress.
+    assert safe_watermark(100, set()) == 100
+    # A failure above the lowest id walked keeps the resume point above it.
+    assert safe_watermark(100, {150}) == 151
+    # A failure below (already walked) does not move it back.
+    assert safe_watermark(200, {150}) == 200
+    # Several failures: resume above the highest.
+    assert safe_watermark(100, {120, 180, 130}) == 181

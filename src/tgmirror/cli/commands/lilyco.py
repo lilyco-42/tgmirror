@@ -217,6 +217,12 @@ def stream(
             seen_ids: set[int] = set()
             ok_count = 0
             fail_count = 0
+            # A message whose media could not be moved must NOT be crossed by the
+            # watermark: the watermark is the resume point, so letting it pass a
+            # failed file loses that file for good (observed: a 1327 MiB file that
+            # kept meeting FLOOD_PREMIUM_WAIT was skipped and the watermark moved
+            # below it, so the next round never looked at it again).
+            failed_ids: set[int] = set()
             offset_id = load_watermark(channel)
             if offset_id:
                 typer.echo(f"从水位线续跑（offset_id={offset_id}，跳过更新的历史）", err=True)
@@ -236,6 +242,17 @@ def stream(
             # --stall-timeout, the round ends and the runner resumes from the
             # watermark that is already on disk.
             progress = [asyncio.get_running_loop().time()]
+
+            def safe_watermark(lowest: int) -> int:
+                """The resume point, never below a message whose media failed.
+
+                Messages are walked newest -> oldest, so a failure at id N means
+                every id >= N must stay reachable: resume just above the highest
+                failed one.
+                """
+                if not failed_ids:
+                    return lowest
+                return max(lowest, max(failed_ids) + 1)
 
             def stamp() -> None:
                 progress[0] = asyncio.get_running_loop().time()
@@ -323,6 +340,7 @@ def stream(
 
                     if res is None:
                         fail_count += 1
+                        failed_ids.add(msg.id)
                         return
                     prefix = "[媒体]" if res.ok else "[失败]"
                     line = f"{prefix} msg#{res.msg_id} {res.detail}"
@@ -427,8 +445,9 @@ def stream(
             await _drain()
             skipped = len(seen_ids) - ok_count - fail_count
             # Persist the resume point so the next round continues from here.
-            if lowest_seen and lowest_seen != offset_id:
-                save_watermark(channel, lowest_seen)
+            resume = safe_watermark(lowest_seen)
+            if resume and resume != offset_id:
+                save_watermark(channel, resume)
             typer.echo(
                 f"\n[完成] 成功 {ok_count}，失败 {fail_count}，跳过 {skipped}，水位线={lowest_seen}"
             )
