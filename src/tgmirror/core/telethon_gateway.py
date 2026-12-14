@@ -1250,6 +1250,34 @@ def _publish(part: str, final: Path) -> None:
 # ---- client, auth, gateway ------------------------------------------------------------------
 
 
+def _proxy_from_env() -> dict[str, object] | None:
+    """Telethon ``proxy=`` dict from ``TGMIRROR_PROXY`` (e.g. ``socks5://127.0.0.1:7897``).
+
+    Telethon does not read the usual ``ALL_PROXY``/``HTTPS_PROXY`` variables: a
+    proxy has to be passed to the client explicitly. A host behind a blocked
+    network (the Radxa box reaches Telegram only through mihomo) sets this one
+    variable instead of taking over its routing with a TUN device.
+    """
+    raw = os.environ.get("TGMIRROR_PROXY", "").strip()
+    if not raw:
+        return None
+    from urllib.parse import urlsplit
+
+    url = urlsplit(raw if "://" in raw else f"socks5://{raw}")
+    if not url.hostname or not url.port:
+        return None
+    proxy: dict[str, object] = {
+        "proxy_type": (url.scheme or "socks5").lower(),
+        "addr": url.hostname,
+        "port": int(url.port),
+        "rdns": True,
+    }
+    if url.username:
+        proxy["username"] = url.username
+        proxy["password"] = url.password or ""
+    return proxy
+
+
 def make_client(session_path: Path, api_id: int, api_hash: str) -> TelegramClient:
     """Telethon client as decided in D6: FloodWait is never slept silently."""
     return TelegramClient(
@@ -1261,6 +1289,7 @@ def make_client(session_path: Path, api_id: int, api_hash: str) -> TelegramClien
         connection_retries=5,
         retry_delay=1,
         auto_reconnect=True,
+        proxy=_proxy_from_env(),
     )
 
 

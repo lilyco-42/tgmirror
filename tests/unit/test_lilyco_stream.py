@@ -561,3 +561,39 @@ async def test_real_telethon_auth_has_everything_a_stream_retry_needs() -> None:
         assert not isinstance(exc.value, AttributeError)
     finally:
         os.close(fd)
+
+
+def test_proxy_is_read_from_the_environment(monkeypatch) -> None:
+    """Telethon ignores ALL_PROXY/HTTPS_PROXY: a proxy must be passed explicitly.
+
+    The Radxa box reaches Telegram only through a local mixed-port proxy, so the
+    gateway builds Telethon's ``proxy=`` dict from TGMIRROR_PROXY instead of
+    taking over the machine's routing with a TUN device.
+    """
+    import tgmirror.core.telethon_gateway as gw
+
+    monkeypatch.delenv("TGMIRROR_PROXY", raising=False)
+    assert gw._proxy_from_env() is None
+
+    monkeypatch.setenv("TGMIRROR_PROXY", "socks5://127.0.0.1:7897")
+    assert gw._proxy_from_env() == {
+        "proxy_type": "socks5",
+        "addr": "127.0.0.1",
+        "port": 7897,
+        "rdns": True,
+    }
+
+    # A bare host:port is a SOCKS proxy; credentials, when present, are kept.
+    monkeypatch.setenv("TGMIRROR_PROXY", "user:pass@10.0.0.5:1080")
+    assert gw._proxy_from_env() == {
+        "proxy_type": "socks5",
+        "addr": "10.0.0.5",
+        "port": 1080,
+        "rdns": True,
+        "username": "user",
+        "password": "pass",
+    }
+
+    # An http:// URL stays http (Telethon accepts http as proxy_type).
+    monkeypatch.setenv("TGMIRROR_PROXY", "http://127.0.0.1:7897")
+    assert gw._proxy_from_env()["proxy_type"] == "http"
