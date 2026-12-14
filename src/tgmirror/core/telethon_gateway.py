@@ -1269,6 +1269,11 @@ class TelethonAuth:
 
     def __init__(self, client: TelegramClient) -> None:
         self._client = client
+        # Used by the flood/backoff waits in _fill_stream. Only the gateway took
+        # a `sleep` argument, so the very first retry in a stream died with
+        # AttributeError: 'TelethonAuth' object has no attribute '_sleep' (584
+        # messages in one run).
+        self._sleep = asyncio.sleep
         # Connection per data centre, kept and reused: a fresh TCP+auth handshake
         # per file dominated the small-file case.
         self._stream_senders: dict[int, Any] = {}

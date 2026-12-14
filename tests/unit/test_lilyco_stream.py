@@ -521,3 +521,43 @@ async def test_a_silent_chunk_times_out_and_resumes(monkeypatch) -> None:
         assert client.starts[1] > 0
     finally:
         os.close(fd)
+
+
+async def test_real_telethon_auth_has_everything_a_stream_retry_needs() -> None:
+    """The retry path must work on an auth built the way the CLI builds it.
+
+    A flood wait in ``_fill_stream`` called ``self._sleep``, but only
+    ``TelethonGateway`` defined it — ``TelethonAuth`` did not. Unit tests used to
+    inject it by hand, so the bug escaped and failed 584 real messages with
+    ``AttributeError: 'TelethonAuth' object has no attribute '_sleep'``.
+    """
+
+    class FakeClient:
+        """Enough of a client to construct TelethonAuth and fail a chunk."""
+
+        def iter_download(self, doc, **kw):  # noqa: ARG002
+            async def gen():
+                raise TimeoutError("a chunk never arrived")
+                yield b""  # pragma: no cover
+
+            return gen()
+
+        async def is_connected(self) -> bool:
+            return True
+
+    auth = TelethonAuth(FakeClient())  # type: ignore[arg-type]
+    # The real thing must exist (this is the bug), but a test cannot wait out
+    # the real backoff — swap it for a no-op and check the retry path runs.
+    assert auth._sleep is asyncio.sleep
+    auth._sleep = _no_sleep  # type: ignore[method-assign]
+
+    blob = os.urandom(2 * DOWN_PART)
+    fd = os.memfd_create("test", 0)
+    try:
+        # A timeout is retried; the retry reaches self._sleep. It must not raise
+        # AttributeError — a slow/throttled account hits this path constantly.
+        with pytest.raises(Exception) as exc:
+            await auth.fill_memfd(_doc_message(len(blob)), fd)
+        assert not isinstance(exc.value, AttributeError)
+    finally:
+        os.close(fd)
